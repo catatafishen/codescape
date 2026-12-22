@@ -30,8 +30,11 @@ object GitHistoryCalculator {
     private val LOG = Logger.getInstance(GitHistoryCalculator::class.java)
     private const val PROCESS_TIMEOUT_SECONDS = 600L
 
-    /** Flush an in-progress batch to [onBatch] after this many newly-parsed commits. */
+    /** Offer an in-progress batch to [onBatch] after this many newly-parsed commits (subject to rate limiting). */
     private const val BATCH_SIZE = 100
+
+    /** Minimum wall-clock gap between two progress batches. */
+    private const val MIN_BATCH_INTERVAL_NANOS = 250_000_000L
 
     /** Marks the start of a commit header line in the `git log` output (never appears in file paths). */
     private const val HEADER_MARKER = '\u0001'
@@ -40,8 +43,8 @@ object GitHistoryCalculator {
      * @param stopRequested polled between commits; when set, the scan stops early (its git
      *   subprocess is killed) but everything parsed so far is still cached and returned — a
      *   pause, not a discard. The next call resumes from the last fully-parsed commit.
-     * @param onBatch invoked on this (background) thread every [BATCH_SIZE] newly-parsed commits,
-     *   and once more at the end, with the full merged+sorted commit list accumulated so far
+     * @param onBatch invoked on this (background) thread at most every [BATCH_SIZE] newly-parsed
+     *   commits (rate-limited by time), and once more at the end, with the full merged+sorted commit list accumulated so far
      *   across all repo roots — lets the UI render progressively during a long scan.
      */
     fun compute(
@@ -58,16 +61,36 @@ object GitHistoryCalculator {
 
         fun merged(): List<HistoryCommit> = perRoot.values.flatten().sortedBy { it.epochSeconds }
 
+        // Each progress batch re-merges (and the consumer re-aggregates) the whole history so far,
+        // so its cost grows with the number of commits. Rate-limit by wall-clock time, and back off
+        // further when a batch itself is slow, to keep total progress-reporting overhead bounded
+        // instead of quadratic in history length.
+        var nextBatchAtNanos = 0L
+        val throttledBatch = {
+            val started = System.nanoTime()
+            if (started >= nextBatchAtNanos) {
+                onBatch(merged())
+                val finished = System.nanoTime()
+                nextBatchAtNanos = finished + maxOf(MIN_BATCH_INTERVAL_NANOS, (finished - started) * 4)
+            }
+        }
+
         for (root in roots) {
             if (stopRequested.get()) break
             indicator?.text2 = "Reading commit history for $root"
+            val accum = perRoot.getValue(root)
+            val sizeBefore = accum.size
+            val lastShaBefore = accum.lastOrNull()?.sha
             try {
-                readHistory(root, perRoot.getValue(root), indicator, stopRequested) { onBatch(merged()) }
+                readHistory(root, accum, indicator, stopRequested, throttledBatch)
             } catch (e: Throwable) {
                 if (e is InterruptedException || e is ProcessCanceledException) throw e
                 LOG.info("git log --numstat failed for $root: ${e.message}")
             } finally {
-                GitHistoryCache.save(root, perRoot.getValue(root))
+                // Don't re-serialize the whole history when the scan found nothing new.
+                if (accum.size != sizeBefore || accum.lastOrNull()?.sha != lastShaBefore) {
+                    GitHistoryCache.save(root, accum)
+                }
             }
         }
         val result = merged()
@@ -116,7 +139,10 @@ object GitHistoryCalculator {
     /** True if [sha] is still an ancestor of HEAD (cache is safe to extend incrementally). */
     private fun isAncestor(repoRoot: String, sha: String): Boolean {
         return try {
-            val proc = ProcessBuilder("git", "-C", repoRoot, "merge-base", "--is-ancestor", sha, "HEAD").start()
+            val proc = ProcessBuilder("git", "-C", repoRoot, "merge-base", "--is-ancestor", sha, "HEAD")
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
             val finished = proc.waitFor(10, TimeUnit.SECONDS)
             val ok = finished && proc.exitValue() == 0
             if (proc.isAlive) proc.destroyForcibly()
@@ -139,7 +165,8 @@ object GitHistoryCalculator {
             "--pretty=format:$HEADER_MARKER%H %ct",
             range,
         )
-        pb.redirectErrorStream(false)
+        // stderr is never read; discard it so a chatty git can't fill the pipe buffer and block.
+        pb.redirectError(ProcessBuilder.Redirect.DISCARD)
         return try {
             pb.start()
         } catch (e: IOException) {
@@ -165,6 +192,7 @@ object GitHistoryCalculator {
                 var deltas: LinkedHashMap<String, Long>? = null
                 var sinceLastBatch = 0
                 var lines = 0
+                val pathPool = HashMap<String, String>()
 
                 fun flush() {
                     val s = sha ?: return
@@ -202,7 +230,9 @@ object GitHistoryCalculator {
                             val removed = line.substring(tab1 + 1, tab2).toLongOrNull()
                             // "-\t-\tpath" marks a binary file; added/removed parse to null and are skipped.
                             if (added != null && removed != null) {
-                                val path = line.substring(tab2 + 1)
+                                // The same path recurs in many commits — share one String instance.
+                                val rawPath = line.substring(tab2 + 1)
+                                val path = pathPool.getOrPut(rawPath) { rawPath }
                                 val net = added - removed
                                 if (net != 0L) deltas?.merge(path, net, Long::plus)
                             }

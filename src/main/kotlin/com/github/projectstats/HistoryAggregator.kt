@@ -14,33 +14,51 @@ object HistoryAggregator {
     fun seriesFor(data: HistoryData, path: List<String>): HistorySeriesSet {
         val commits = data.commits
         val n = commits.size
+        val prefix = if (path.isEmpty()) "" else path.joinToString("/", postfix = "/")
         val totalArr = LongArray(n)
-        val childArrs = LinkedHashMap<String, LongArray>()
-        val childHasChildren = HashMap<String, Boolean>()
+        val slots = LinkedHashMap<String, Slot>()
+        // The same file path shows up in many commits; resolve it to its child slot once instead
+        // of re-splitting the path for every delta (this loop runs over the entire history).
+        val slotByFile = HashMap<String, Slot>()
         var totalCum = 0L
-        val childCum = HashMap<String, Long>()
 
         for (i in 0 until n) {
             for ((filePath, delta) in commits[i].fileDeltas) {
                 if (delta == 0L) continue
-                val parts = filePath.split('/').filter { it.isNotEmpty() }
-                if (parts.size <= path.size) continue
-                if (path.indices.any { parts[it] != path[it] }) continue
-
+                val slot = slotByFile.getOrPut(filePath) { resolveSlot(filePath, prefix, slots, n) }
+                if (slot === OUT_OF_SCOPE) continue
                 totalCum += delta
-                val childName = parts[path.size]
-                childCum[childName] = (childCum[childName] ?: 0L) + delta
-                if (parts.size > path.size + 2) childHasChildren[childName] = true
+                slot.cum += delta
             }
             totalArr[i] = totalCum
-            for ((name, cum) in childCum) {
-                childArrs.getOrPut(name) { LongArray(n) }[i] = cum
-            }
+            for (slot in slots.values) slot.values[i] = slot.cum
         }
 
-        val children = childArrs.entries
-            .map { (name, arr) -> ChildSeries(name, arr, childHasChildren[name] == true) }
+        val children = slots.values
+            .map { ChildSeries(it.name, it.values, it.hasChildren) }
             .sortedByDescending { it.values.lastOrNull() ?: 0L }
         return HistorySeriesSet(commits, totalArr, children)
+    }
+
+    /** Running state for one immediate child of the scope being aggregated. */
+    private class Slot(val name: String, val values: LongArray) {
+        var cum = 0L
+        var hasChildren = false
+    }
+
+    private val OUT_OF_SCOPE = Slot("", LongArray(0))
+
+    /** Maps [filePath] to the slot of the immediate child of [prefix] that contains it. */
+    private fun resolveSlot(filePath: String, prefix: String, slots: MutableMap<String, Slot>, n: Int): Slot {
+        if (!filePath.startsWith(prefix)) return OUT_OF_SCOPE
+        val start = prefix.length
+        if (start >= filePath.length) return OUT_OF_SCOPE
+        val slash = filePath.indexOf('/', start)
+        val name = if (slash < 0) filePath.substring(start) else filePath.substring(start, slash)
+        if (name.isEmpty()) return OUT_OF_SCOPE
+        val slot = slots.getOrPut(name) { Slot(name, LongArray(n)) }
+        // Drillable only if something sits at least two levels below the child (child/dir/file).
+        if (slash >= 0 && filePath.indexOf('/', slash + 1) >= 0) slot.hasChildren = true
+        return slot
     }
 }

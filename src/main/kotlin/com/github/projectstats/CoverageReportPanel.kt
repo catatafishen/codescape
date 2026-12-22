@@ -3,7 +3,10 @@ package com.github.projectstats
 import com.github.projectstats.coverage.CoverageLoader
 import com.github.projectstats.coverage.CoverageReportSettings
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileChooser.FileChooser
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.guessProjectDir
@@ -25,6 +28,9 @@ class CoverageReportPanel(private val project: Project, private val onChanged: (
 
     private val settings = CoverageReportSettings.getInstance(project)
     private val checkboxMap = mutableMapOf<String, JBCheckBox>()
+
+    /** Auto-discovered report paths; null until the background discovery has finished. */
+    private var autoDetectedReports: List<String>? = null
     private val reportListPanel = JPanel().apply {
         layout = BoxLayout(this, BoxLayout.Y_AXIS)
     }
@@ -58,27 +64,54 @@ class CoverageReportPanel(private val project: Project, private val onChanged: (
         add(buttonPanel, BorderLayout.SOUTH)
 
         refreshReportList()
+        discoverReportsInBackground()
+    }
+
+    /**
+     * Auto-discovery walks the whole project tree, so it runs once on a pooled thread instead of
+     * on the EDT every time the list is rebuilt. The list shows manual reports straight away and
+     * fills in the auto-detected ones when the walk finishes.
+     */
+    private fun discoverReportsInBackground() {
+        val projectBase = project.guessProjectDir() ?: return
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val found = try {
+                CoverageLoader.discoverReports(projectBase, null).autoDetected
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            // The panel lives in a modal dialog, so the update must be allowed in any modality.
+            ApplicationManager.getApplication().invokeLater({
+                autoDetectedReports = found
+                refreshReportList()
+            }, ModalityState.any())
+        }
     }
 
     private fun refreshReportList() {
         reportListPanel.removeAll()
         checkboxMap.clear()
 
-        val projectBase = project.guessProjectDir() ?: return
-
-        // Discover auto-detected reports
-        val discovery = CoverageLoader.discoverReports(projectBase, null)
-        val autoDetected = discovery.autoDetected.toMutableSet()
+        val autoDetected = autoDetectedReports?.toSet()
+        if (autoDetected == null) {
+            reportListPanel.add(JBLabel("Looking for coverage reports…").apply {
+                font = font.deriveFont(Font.ITALIC, 10f)
+                foreground = JBColor.GRAY
+            })
+        }
 
         // Add auto-detected reports
-        if (autoDetected.isNotEmpty()) {
+        if (!autoDetected.isNullOrEmpty()) {
+            val manualPaths = settings.manualReports.mapTo(HashSet()) { it.path }
             reportListPanel.add(JBLabel("Auto-detected:").apply {
                 font = font.deriveFont(Font.ITALIC, 10f)
                 foreground = JBColor.GRAY
             })
 
             for (path in autoDetected) {
-                val isEnabled = path !in settings.excludedPaths && path !in settings.manualReports.map { it.path }
+                val isEnabled = path !in settings.excludedPaths && path !in manualPaths
                 val checkbox = JBCheckBox(File(path).name, isEnabled).apply {
                     toolTipText = path
                     addActionListener {
@@ -97,7 +130,7 @@ class CoverageReportPanel(private val project: Project, private val onChanged: (
 
         // Add manual reports
         if (settings.manualReports.isNotEmpty()) {
-            if (autoDetected.isNotEmpty()) {
+            if (autoDetected == null || autoDetected.isNotEmpty()) {
                 reportListPanel.add(Box.createVerticalStrut(8))
             }
             reportListPanel.add(JBLabel("Manual:").apply {
