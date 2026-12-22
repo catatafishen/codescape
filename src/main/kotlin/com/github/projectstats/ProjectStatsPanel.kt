@@ -21,6 +21,7 @@ import com.intellij.util.ui.JBUI
 import java.awt.*
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.*
 import javax.swing.event.ChangeEvent
 import javax.swing.table.AbstractTableModel
@@ -80,6 +81,9 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     private val historyChart = HistoryChartPanel()
     private var historyData: HistoryData = HistoryData(emptyList())
     private val historyStopRequested = AtomicBoolean(false)
+
+    /** Newest history batch produced by the background scan that the EDT hasn't applied yet. */
+    private val pendingHistory = AtomicReference<HistoryChartPanel.PreparedHistory?>(null)
     private var historyScanning = false
     private var historyScanStarted = false
     private val historyStatusLabel = JBLabel(" ")
@@ -99,6 +103,7 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     private var currentColorFn: (StatGroup) -> Color = { JBColor.GRAY }
     var isScanning: Boolean = false
         private set
+    private var rescanRequested = false
     private var lastScanResult: ScanResult? = null
     private var lastGroupBy: GroupBy? = null
     private var lastMetric: Metric? = null
@@ -283,35 +288,38 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     }
 
     fun runScan() {
-        setScanning(true)
+        // Never run two scans at once (each one spawns git and parses every file). A request that
+        // arrives mid-scan — e.g. toggling a coverage report — is remembered and replayed afterwards.
+        if (isScanning) {
+            rescanRequested = true
+            return
+        }
+        isScanning = true
         object : Task.Backgroundable(project, "Computing project statistics", true) {
+            private var result: ScanResult? = null
+
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = false
                 indicator.text = "Scanning project files"
-                val result = ProjectScanner.scan(project, indicator)
-                ApplicationManager.getApplication().invokeLater {
-                    scanResult = result
-                    setScanning(false)
-                    refreshViews()
-                }
+                result = ProjectScanner.scan(project, indicator)
             }
 
-            override fun onCancel() {
-                ApplicationManager.getApplication().invokeLater {
-                    setScanning(false)
-                }
+            // onSuccess/onFinished run on the EDT and are skipped/handled correctly on project
+            // disposal, unlike a bare invokeLater from run(). Failures are logged by the default
+            // onThrowable.
+            override fun onSuccess() {
+                scanResult = result ?: return
+                refreshViews()
             }
 
-            override fun onThrowable(error: Throwable) {
-                ApplicationManager.getApplication().invokeLater {
-                    setScanning(false)
+            override fun onFinished() {
+                isScanning = false
+                if (rescanRequested) {
+                    rescanRequested = false
+                    if (!project.isDisposed) runScan()
                 }
             }
         }.queue()
-    }
-
-    private fun setScanning(running: Boolean) {
-        isScanning = running
     }
 
     private fun refreshViews() {
@@ -453,26 +461,44 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 GitHistoryCalculator.compute(project, indicator, historyStopRequested) { commits ->
-                    ApplicationManager.getApplication().invokeLater {
-                        historyData = HistoryData(commits)
-                        historyChart.setData(historyData)
-                        historyStatusLabel.text = "Scanned ${commits.size} commits…"
+                    // Aggregate here on the background thread — it walks the whole history, which
+                    // must not happen on the EDT for every streamed batch.
+                    val prepared = historyChart.prepare(HistoryData(commits))
+                    // Coalesce: if the EDT is busy, only the newest batch is applied when it catches up.
+                    if (pendingHistory.getAndSet(prepared) == null) {
+                        ApplicationManager.getApplication().invokeLater {
+                            if (applyPendingHistory()) {
+                                historyStatusLabel.text = "Scanned ${historyData.commits.size} commits…"
+                            }
+                        }
                     }
                 }
             }
 
             override fun onSuccess() {
+                applyPendingHistory()
                 finishHistoryScan("Scanned ${historyData.commits.size} commits")
             }
 
             override fun onCancel() {
+                applyPendingHistory()
                 finishHistoryScan("Stopped after ${historyData.commits.size} commits")
             }
 
             override fun onThrowable(error: Throwable) {
+                super.onThrowable(error) // keep the default logging
+                applyPendingHistory()
                 finishHistoryScan("History scan failed: ${error.message}")
             }
         }.queue()
+    }
+
+    /** Applies the newest streamed history batch, if one is waiting. Returns false if there was none. */
+    private fun applyPendingHistory(): Boolean {
+        val prepared = pendingHistory.getAndSet(null) ?: return false
+        historyData = prepared.data
+        historyChart.setData(prepared)
+        return true
     }
 
     private fun finishHistoryScan(status: String) {

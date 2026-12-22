@@ -1,6 +1,7 @@
 package com.github.projectstats
 
 import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectRootManager
@@ -33,7 +34,8 @@ object GitCommitCountCalculator {
             try {
                 readGitLog(root, result, indicator)
             } catch (e: Throwable) {
-                if (e is InterruptedException) throw e
+                // Cancellation must propagate — swallowing it would leave a cancelled scan running.
+                if (e is InterruptedException || e is ProcessCanceledException) throw e
                 LOG.info("git log failed for $root: ${e.message}")
             }
         }
@@ -74,7 +76,8 @@ object GitCommitCountCalculator {
             "--name-only",
             "HEAD",
         )
-        pb.redirectErrorStream(false)
+        // stderr is never read; discard it so a chatty git can't fill the pipe buffer and block.
+        pb.redirectError(ProcessBuilder.Redirect.DISCARD)
         val proc: Process = try {
             pb.start()
         } catch (e: IOException) {

@@ -20,6 +20,7 @@ import javax.swing.JPanel
 import javax.swing.Scrollable
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** How commits are spaced along the X axis. */
 enum class HistoryXScale(val display: String) {
@@ -47,9 +48,23 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         fun display(): String = chain.joinToString("/")
     }
 
+    /**
+     * A dataset whose series were already aggregated (off the EDT) for the drill path that was
+     * current at the time — see [prepare].
+     */
+    class PreparedHistory internal constructor(
+        internal val data: HistoryData,
+        internal val path: List<String>,
+        internal val series: HistorySeriesSet,
+    )
+
     private var data: HistoryData = HistoryData(emptyList())
     private var series: HistorySeriesSet = HistorySeriesSet(emptyList(), LongArray(0), emptyList())
     private val drillStack = ArrayDeque<HistoryDrillStep>()
+
+    /** Immutable copy of the current drill path, readable from background threads by [prepare]. */
+    @Volatile
+    private var drillPathSnapshot: List<String> = emptyList()
     private var onDrillChanged: ((List<String>) -> Unit)? = null
     private var onOpenCommit: ((HistoryCommit) -> Unit)? = null
     private var xScale: HistoryXScale = HistoryXScale.INDEX
@@ -75,10 +90,20 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         add(legendScroll, BorderLayout.EAST)
     }
 
+    /**
+     * Aggregates [newData] for the current drill path. Walks the entire history, so call it from a
+     * background thread (safe from any thread) and hand the result to [setData] on the EDT.
+     */
+    fun prepare(newData: HistoryData): PreparedHistory {
+        val path = drillPathSnapshot
+        return PreparedHistory(newData, path, HistoryAggregator.seriesFor(newData, path))
+    }
+
     /** Replace the full dataset (called on every streamed batch); preserves the current drill path. */
-    fun setData(newData: HistoryData) {
-        data = newData
-        recompute()
+    fun setData(prepared: PreparedHistory) {
+        data = prepared.data
+        // The user may have drilled elsewhere while the batch was being prepared.
+        if (prepared.path == drillPathSnapshot) applySeries(prepared.series) else recompute()
     }
 
     fun setOnDrillChanged(listener: (List<String>) -> Unit) {
@@ -96,7 +121,7 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         canvas.repaint()
     }
 
-    private fun flatPath(): List<String> = drillStack.flatMap { it.chain }
+    private fun flatPath(): List<String> = drillPathSnapshot
 
     fun drillDepth(): Int = drillStack.size
 
@@ -108,15 +133,13 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
     fun popToDepth(keep: Int) {
         if (keep < 0 || keep >= drillStack.size) return
         while (drillStack.size > keep) drillStack.removeLast()
-        recompute()
-        onDrillChanged?.invoke(flatPath())
+        drillStackChanged()
     }
 
     fun popDrill(): Boolean {
         if (drillStack.isEmpty()) return false
         drillStack.removeLast()
-        recompute()
-        onDrillChanged?.invoke(flatPath())
+        drillStackChanged()
         return true
     }
 
@@ -133,14 +156,26 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             currentSeries = HistoryAggregator.seriesFor(data, currentPath)
         }
         drillStack.addLast(HistoryDrillStep(chain))
+        drillPathSnapshot = drillStack.flatMap { it.chain }
+        // currentSeries is already the aggregation for the final path — no need to compute it again.
+        applySeries(currentSeries)
+        onDrillChanged?.invoke(flatPath())
+    }
+
+    private fun drillStackChanged() {
+        drillPathSnapshot = drillStack.flatMap { it.chain }
         recompute()
         onDrillChanged?.invoke(flatPath())
     }
 
     private fun recompute() {
-        series = HistoryAggregator.seriesFor(data, flatPath())
+        applySeries(HistoryAggregator.seriesFor(data, flatPath()))
+    }
+
+    private fun applySeries(newSeries: HistorySeriesSet) {
+        series = newSeries
         rebuildLegend()
-        canvas.repaint()
+        canvas.invalidateGeometry()
     }
 
     private fun rebuildLegend() {
@@ -196,7 +231,19 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         override fun getScrollableTracksViewportWidth() = zoom <= 1.0
         override fun getScrollableTracksViewportHeight() = true
 
+        // Chart geometry. Building it walks every commit for every band, so it is cached and only
+        // rebuilt when the series, the canvas size or the X scale changes — not on every repaint
+        // (tooltips, scrolling and cursor changes all trigger repaints).
+        private var geometryDirty = true
+        private var geomWidth = -1
+        private var geomHeight = -1
+        private var geomScale: HistoryXScale? = null
+        private var geomMinVal = 0L
+        private var geomRange = 1L
         private var bands: List<Triple<Path2D.Double, ChildSeries, Int>> = emptyList()
+        private var totalPath: Path2D.Double? = null
+
+        /** Commit node positions on the total line. [nodeX] is non-decreasing (commits are time-sorted). */
         private var nodeX: DoubleArray = DoubleArray(0)
         private var nodeY: DoubleArray = DoubleArray(0)
         private val marginLeft = 60
@@ -204,6 +251,7 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         private val marginTop = 10
         private val marginBottom = 10
         private val nodeHitRadius = 6.0
+        private val nodeMarkerRadius = 2.5
         private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
 
         init {
@@ -229,47 +277,65 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             })
             addMouseMotionListener(object : MouseMotionAdapter() {
                 override fun mouseMoved(e: MouseEvent) {
-                    cursor = if (hitNode(e.x, e.y) != null) {
+                    val newCursor = if (hitNode(e.x, e.y) != null) {
                         Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
                     } else {
                         Cursor.getDefaultCursor()
                     }
+                    // Only touch the cursor when it actually changes, to avoid native cursor churn.
+                    if (cursor !== newCursor) cursor = newCursor
                 }
             })
         }
 
-        private fun hitBand(x: Int, y: Int): ChildSeries? =
-            bands.lastOrNull { (shape, _, _) -> shape.contains(x.toDouble(), y.toDouble()) }?.second
+        /** Marks the cached geometry stale (the series changed) and schedules a repaint. */
+        fun invalidateGeometry() {
+            geometryDirty = true
+            repaint()
+        }
+
+        private fun hitBand(x: Int, y: Int): ChildSeries? {
+            ensureGeometry()
+            return bands.lastOrNull { (shape, _, _) -> shape.contains(x.toDouble(), y.toDouble()) }?.second
+        }
+
+        /** First index whose node X is >= [x] (== size if none). Relies on [nodeX] being sorted. */
+        private fun lowerBound(x: Double): Int {
+            var lo = 0
+            var hi = nodeX.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (nodeX[mid] < x) lo = mid + 1 else hi = mid
+            }
+            return lo
+        }
 
         /** Index of the commit node under (or within [nodeHitRadius] of) the given point, if any. */
         private fun hitNode(x: Int, y: Int): Int? {
+            ensureGeometry()
             var best: Int? = null
             var bestDist = nodeHitRadius
-            for (i in nodeX.indices) {
-                val dx = nodeX[i] - x
-                val dy = nodeY[i] - y
-                val dist = Math.hypot(dx, dy)
+            var i = lowerBound(x - nodeHitRadius)
+            while (i < nodeX.size && nodeX[i] <= x + nodeHitRadius) {
+                val dist = Math.hypot(nodeX[i] - x, nodeY[i] - y)
                 if (dist <= bestDist) {
                     bestDist = dist
                     best = i
                 }
+                i++
             }
             return best
         }
 
         private fun nearestIndex(mouseX: Int): Int {
+            ensureGeometry()
             val n = nodeX.size
             if (n == 0) return -1
-            var best = 0
-            var bestDist = Double.MAX_VALUE
-            for (i in 0 until n) {
-                val dist = Math.abs(nodeX[i] - mouseX)
-                if (dist < bestDist) {
-                    bestDist = dist
-                    best = i
-                }
-            }
-            return best
+            val right = lowerBound(mouseX.toDouble())
+            if (right == 0) return 0
+            if (right == n) return n - 1
+            val left = right - 1
+            return if (mouseX - nodeX[left] <= nodeX[right] - mouseX) left else right
         }
 
         override fun getToolTipText(event: MouseEvent): String? {
@@ -302,16 +368,88 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             return sb.toString()
         }
 
+        private fun plotBottom(): Int = height - marginBottom
+
+        private fun plotHeight(): Int = (plotBottom() - marginTop).coerceAtLeast(1)
+
+        private fun yAt(v: Long): Double =
+            plotBottom() - plotHeight() * ((v - geomMinVal).toDouble() / geomRange)
+
+        /** Rebuilds band shapes, the total line and node positions if anything they depend on changed. */
+        private fun ensureGeometry() {
+            if (!geometryDirty && geomWidth == width && geomHeight == height && geomScale == xScale) return
+            geometryDirty = false
+            geomWidth = width
+            geomHeight = height
+            geomScale = xScale
+
+            val s = series
+            val n = s.commits.size
+            if (n == 0) {
+                bands = emptyList()
+                totalPath = null
+                nodeX = DoubleArray(0)
+                nodeY = DoubleArray(0)
+                return
+            }
+
+            val plotLeft = marginLeft
+            val plotW = (width - marginRight - plotLeft).coerceAtLeast(1)
+
+            val maxVal = max(1L, s.total.maxOrNull() ?: 0L)
+            geomMinVal = min(0L, s.total.minOrNull() ?: 0L)
+            geomRange = (maxVal - geomMinVal).coerceAtLeast(1L)
+
+            val minT = s.commits.first().epochSeconds
+            val maxT = s.commits.last().epochSeconds
+            val tRange = (maxT - minT).coerceAtLeast(1L)
+
+            val xs = DoubleArray(n) { i ->
+                when (xScale) {
+                    HistoryXScale.INDEX -> plotLeft + plotW * (if (n <= 1) 0.0 else i.toDouble() / (n - 1))
+                    HistoryXScale.TIME -> plotLeft + plotW * (s.commits[i].epochSeconds - minT).toDouble() / tRange
+                }
+            }
+
+            // Stacked bands, bottom-up.
+            val runningBase = LongArray(n)
+            val placed = ArrayList<Triple<Path2D.Double, ChildSeries, Int>>(s.children.size)
+            for ((idx, child) in s.children.withIndex()) {
+                val path = Path2D.Double(Path2D.WIND_NON_ZERO, 2 * n + 1)
+                for (i in 0 until n) {
+                    val y = yAt(runningBase[i] + child.values[i])
+                    if (i == 0) path.moveTo(xs[i], y) else path.lineTo(xs[i], y)
+                }
+                for (i in n - 1 downTo 0) {
+                    path.lineTo(xs[i], yAt(runningBase[i]))
+                }
+                path.closePath()
+                placed += Triple(path, child, idx)
+                for (i in 0 until n) runningBase[i] += child.values[i]
+            }
+            bands = placed
+
+            // Total line along the stack top (== sum of all children by construction).
+            val total = Path2D.Double(Path2D.WIND_NON_ZERO, n)
+            val ys = DoubleArray(n)
+            for (i in 0 until n) {
+                val y = yAt(s.total[i])
+                ys[i] = y
+                if (i == 0) total.moveTo(xs[i], y) else total.lineTo(xs[i], y)
+            }
+            totalPath = total
+            nodeX = xs
+            nodeY = ys
+        }
+
         override fun paintComponent(g: Graphics) {
             super.paintComponent(g)
             val g2 = g as Graphics2D
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
 
+            ensureGeometry()
             val n = series.commits.size
             if (n == 0) {
-                bands = emptyList()
-                nodeX = DoubleArray(0)
-                nodeY = DoubleArray(0)
                 g2.color = JBColor.GRAY
                 g2.drawString("No history scanned yet", marginLeft, height / 2)
                 return
@@ -319,31 +457,12 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
 
             val plotLeft = marginLeft
             val plotRight = width - marginRight
-            val plotTop = marginTop
-            val plotBottom = height - marginBottom
-            val plotW = (plotRight - plotLeft).coerceAtLeast(1)
-            val plotH = (plotBottom - plotTop).coerceAtLeast(1)
-
-            val maxVal = max(1L, series.total.maxOrNull() ?: 0L)
-            val minVal = min(0L, series.total.minOrNull() ?: 0L)
-            val range = (maxVal - minVal).coerceAtLeast(1L)
-
-            val minT = series.commits.first().epochSeconds
-            val maxT = series.commits.last().epochSeconds
-            val tRange = (maxT - minT).coerceAtLeast(1L)
-
-            fun xAt(i: Int): Double = when (xScale) {
-                HistoryXScale.INDEX -> plotLeft + plotW * (if (n <= 1) 0.0 else i.toDouble() / (n - 1))
-                HistoryXScale.TIME -> plotLeft + plotW * (series.commits[i].epochSeconds - minT).toDouble() / tRange
-            }
-
-            fun yAt(v: Long): Double = plotBottom - plotH * ((v - minVal).toDouble() / range)
 
             // Gridlines + Y-axis labels at 0%, 50%, 100% of the value range.
             g2.color = JBColor.border()
             g2.font = g2.font.deriveFont(10f)
             for (frac in listOf(0.0, 0.5, 1.0)) {
-                val v = minVal + (range * frac).toLong()
+                val v = geomMinVal + (geomRange * frac).toLong()
                 val y = yAt(v)
                 g2.draw(Line2D.Double(plotLeft.toDouble(), y, plotRight.toDouble(), y))
                 g2.color = JBColor.GRAY
@@ -351,54 +470,18 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
                 g2.color = JBColor.border()
             }
 
-            // Stacked bands, bottom-up; built once per paint since drill/data changes already
-            // trigger repaint via recompute().
-            val runningBase = LongArray(n)
-            val placed = ArrayList<Triple<Path2D.Double, ChildSeries, Int>>()
-            for ((idx, child) in series.children.withIndex()) {
-                val path = Path2D.Double()
-                for (i in 0 until n) {
-                    val x = xAt(i)
-                    val y = yAt(runningBase[i] + child.values[i])
-                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                }
-                for (i in n - 1 downTo 0) {
-                    val x = xAt(i)
-                    val y = yAt(runningBase[i])
-                    path.lineTo(x, y)
-                }
-                path.closePath()
+            for ((path, child, _) in bands) {
                 g2.color = hashColor(child.name)
                 g2.fill(path)
-                placed += Triple(path, child, idx)
-                for (i in 0 until n) runningBase[i] += child.values[i]
             }
-            bands = placed
 
-            // Bold total line along the stack top (== sum of all children by construction).
+            // Bold total line along the stack top.
             g2.color = JBColor.foreground()
             g2.stroke = BasicStroke(1.8f)
-            val totalPath = Path2D.Double()
-            val xs = DoubleArray(n)
-            val ys = DoubleArray(n)
-            for (i in 0 until n) {
-                val x = xAt(i)
-                val y = yAt(series.total[i])
-                xs[i] = x
-                ys[i] = y
-                if (i == 0) totalPath.moveTo(x, y) else totalPath.lineTo(x, y)
-            }
-            g2.draw(totalPath)
+            totalPath?.let { g2.draw(it) }
             g2.stroke = BasicStroke(1f)
-            nodeX = xs
-            nodeY = ys
 
-            // Commit node markers on the total line.
-            g2.color = JBColor.foreground()
-            for (i in 0 until n) {
-                val marker = Ellipse2D.Double(xs[i] - 2.5, ys[i] - 2.5, 5.0, 5.0)
-                g2.fill(marker)
-            }
+            paintNodeMarkers(g2)
 
             // Date range footer.
             g2.color = JBColor.GRAY
@@ -406,7 +489,37 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             val last = series.commits.last()
             val firstDate = Instant.ofEpochSecond(first.epochSeconds).atZone(ZoneId.systemDefault()).format(dateFmt)
             val lastDate = Instant.ofEpochSecond(last.epochSeconds).atZone(ZoneId.systemDefault()).format(dateFmt)
-            g2.drawString("$firstDate \u2192 $lastDate  (${n} commits)", plotLeft, height - 1)
+            g2.drawString("$firstDate → $lastDate  (${n} commits)", plotLeft, height - 1)
+        }
+
+        /**
+         * Commit node markers on the total line. Only markers inside the clip are painted, and
+         * markers that land on the same pixel as the previous one are skipped — with long
+         * histories there are far more commits than horizontal pixels.
+         */
+        private fun paintNodeMarkers(g2: Graphics2D) {
+            val xs = nodeX
+            val ys = nodeY
+            val clip = g2.clipBounds
+            val start = if (clip != null) lowerBound(clip.x - nodeMarkerRadius - 1) else 0
+            val endX = if (clip != null) clip.x + clip.width + nodeMarkerRadius + 1 else Double.MAX_VALUE
+            g2.color = JBColor.foreground()
+            val marker = Ellipse2D.Double()
+            val size = nodeMarkerRadius * 2
+            var lastPx = Int.MIN_VALUE
+            var lastPy = Int.MIN_VALUE
+            var i = start
+            while (i < xs.size && xs[i] <= endX) {
+                val px = xs[i].roundToInt()
+                val py = ys[i].roundToInt()
+                if (px != lastPx || py != lastPy) {
+                    marker.setFrame(xs[i] - nodeMarkerRadius, ys[i] - nodeMarkerRadius, size, size)
+                    g2.fill(marker)
+                    lastPx = px
+                    lastPy = py
+                }
+                i++
+            }
         }
     }
 }

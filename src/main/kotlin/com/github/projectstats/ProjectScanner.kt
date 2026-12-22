@@ -18,8 +18,9 @@ import com.intellij.openapi.vfs.VirtualFileVisitor
 import org.jetbrains.jps.model.java.JavaResourceRootType
 import org.jetbrains.jps.model.java.JavaSourceRootType
 import org.jetbrains.jps.model.module.JpsModuleSourceRootType
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.util.concurrency.AppExecutorUtil
 import java.util.concurrent.Callable
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 object ProjectScanner {
@@ -47,7 +48,7 @@ object ProjectScanner {
         roots.addAll(rootManager.contentRoots)
         if (projectBase != null) roots.add(projectBase)
 
-        val toProcess = collectFiles(roots, indicator)
+        val toProcess = collectFiles(roots, fileIndex, indicator)
         val rawFiles = classifyInParallel(toProcess, project, fileIndex, projectBase, commitCounts, indicator)
 
         // Coverage is opt-in: we only attach it if a recognised report exists at a standard path.
@@ -104,7 +105,11 @@ object ProjectScanner {
     }
 
     /** Phase 1: walk VFS (fast, sequential) to collect candidate files, skipping known build/VCS dirs. */
-    private fun collectFiles(roots: Set<VirtualFile>, indicator: ProgressIndicator?): List<VirtualFile> {
+    private fun collectFiles(
+        roots: Set<VirtualFile>,
+        fileIndex: ProjectFileIndex,
+        indicator: ProgressIndicator?,
+    ): List<VirtualFile> {
         val toProcess = ArrayList<VirtualFile>(4096)
         val seenPaths = HashSet<String>(4096)
         for (root in roots) {
@@ -112,7 +117,11 @@ object ProjectScanner {
             VfsUtilCore.visitChildrenRecursively(root, object : VirtualFileVisitor<Any?>() {
                 override fun visitFile(file: VirtualFile): Boolean {
                     indicator?.checkCanceled()
-                    if (file.isDirectory) return file.name !in SKIPPED_DIRS
+                    if (file.isDirectory) {
+                        // Don't descend into excluded/ignored directories: classify() would drop
+                        // every file in them anyway, after the walk forced them all into the VFS.
+                        return file.name !in SKIPPED_DIRS && !runReadAction { fileIndex.isExcluded(file) }
+                    }
                     if (seenPaths.add(file.path)) toProcess += file
                     return true
                 }
@@ -131,9 +140,9 @@ object ProjectScanner {
         indicator: ProgressIndicator?,
     ): List<FileStat> {
         val parallelism = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
-        val executor = Executors.newFixedThreadPool(parallelism) { r ->
-            Thread(r, "codescape-scanner").apply { isDaemon = true }
-        }
+        // Borrow threads from the platform's shared pool (bounded to `parallelism`) instead of
+        // spinning up a private thread pool for every scan.
+        val executor = AppExecutorUtil.createBoundedApplicationPoolExecutor("CodeScape Scanner", parallelism)
         val files = ArrayList<FileStat>(toProcess.size)
         val progressStep = (toProcess.size / 100).coerceAtLeast(50)
         try {
@@ -215,7 +224,9 @@ object ProjectScanner {
                 nonBlank = stats.nonBlank
                 codeL = stats.code
                 complexity = stats.complexity
-            } catch (_: Throwable) {
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (_: Exception) {
                 // ignore unreadable files; keep size only
             }
         }
