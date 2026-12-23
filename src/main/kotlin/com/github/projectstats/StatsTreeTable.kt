@@ -314,19 +314,29 @@ class StatsTreeTable : JPanel(BorderLayout()) {
     private abstract inner class StatColumn(title: String, val tip: String?) : ColumnInfo<Any?, Any?>(title) {
         abstract fun renderer(): TableCellRenderer
         override fun getTooltipText(): String? = tip
-        protected fun group(item: Any?): StatGroup? = (item as? StatRow)?.group
+        protected fun group(item: Any?): StatGroup? = rowOf(item)?.group
+    }
+
+    /**
+     * The tree-table model hands columns the tree *node* (a [DefaultMutableTreeNode]), not the
+     * [StatRow] stored inside it — unwrap it. Also accepts a bare [StatRow] for convenience.
+     */
+    private fun rowOf(item: Any?): StatRow? = when (item) {
+        is StatRow -> item
+        is DefaultMutableTreeNode -> item.userObject as? StatRow
+        else -> null
     }
 
     private inner class NameColumn : TreeColumnInfo(CodeScapeBundle.message("col.name")) {
         // TreeColumnInfo is the model's tree column; it must be a TreeColumnInfo, so StatColumn can't be the base.
         override fun getComparator(): Comparator<Any?> =
-            compareBy { ((it as? StatRow)?.group?.key ?: "").lowercase() }
+            compareBy { (rowOf(it)?.group?.key ?: "").lowercase() }
     }
 
     private inner class MetricColumn : StatColumn(metric.display, metric.display) {
         override fun valueOf(item: Any?): Any? = group(item)?.value(metric) ?: 0L
         override fun getComparator(): Comparator<Any?> =
-            compareBy { (it as? StatRow)?.group?.value(metric) ?: 0L }
+            compareBy { rowOf(it)?.group?.value(metric) ?: 0L }
 
         override fun renderer(): TableCellRenderer = NumberRenderer { v ->
             when (metric) {
@@ -339,8 +349,8 @@ class StatsTreeTable : JPanel(BorderLayout()) {
     private inner class ShareColumn : StatColumn(
         CodeScapeBundle.message("col.share", metric.display), CodeScapeBundle.message("col.tip.share"),
     ) {
-        override fun valueOf(item: Any?): Any? = item as? StatRow
-        override fun getComparator(): Comparator<Any?> = compareBy { (it as? StatRow)?.share ?: 0.0 }
+        override fun valueOf(item: Any?): Any? = rowOf(item)
+        override fun getComparator(): Comparator<Any?> = compareBy { rowOf(it)?.share ?: 0.0 }
         override fun renderer(): TableCellRenderer = ShareRenderer()
     }
 
@@ -348,7 +358,7 @@ class StatsTreeTable : JPanel(BorderLayout()) {
         StatColumn(CodeScapeBundle.message(extra.titleKey), CodeScapeBundle.message(extra.tipKey)) {
         override fun valueOf(item: Any?): Any? = group(item)
         override fun getComparator(): Comparator<Any?> =
-            compareBy { (it as? StatRow)?.group?.let { g -> extra.valueOf(g) } ?: 0L }
+            compareBy { rowOf(it)?.group?.let { g -> extra.valueOf(g) } ?: 0L }
 
         override fun renderer(): TableCellRenderer = object : DefaultTableCellRenderer() {
             init {
