@@ -74,6 +74,9 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
     private val canvasScroll = JBScrollPane(canvas).apply {
         border = BorderFactory.createEmptyBorder()
         verticalScrollBarPolicy = JBScrollPane.VERTICAL_SCROLLBAR_NEVER
+        // The canvas pins its Y-axis gutter to the visible left edge, so scrolling must repaint
+        // rather than blit the old pixels sideways.
+        viewport.scrollMode = JViewport.SIMPLE_SCROLL_MODE
     }
     private val legend = JPanel().apply {
         layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -281,6 +284,13 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         canvas.repaint()
     }
 
+    /** Scrolls the (zoomed) chart so its visible area starts at canvas X [x], clamped to the valid range. */
+    private fun panTo(x: Int) {
+        val viewport = canvasScroll.viewport
+        val maxX = (canvas.width - viewport.width).coerceAtLeast(0)
+        viewport.viewPosition = Point(x.coerceIn(0, maxX), 0)
+    }
+
     private inner class ChartCanvas : JPanel(), Scrollable {
         override fun getPreferredScrollableViewportSize(): Dimension = preferredSize
         override fun getScrollableUnitIncrement(r: Rectangle, o: Int, d: Int) = 20
@@ -317,15 +327,52 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         private var hoverIdx = -1
         private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
 
+        /** Drag-to-pan state: screen X / view X at mouse press, and whether the press turned into a drag. */
+        private var dragStartScreenX: Int? = null
+        private var dragStartViewX = 0
+        private var dragged = false
+
+        /** True when [x] is over the pinned Y-axis gutter, which covers chart content once scrolled. */
+        private fun inGutter(x: Int): Boolean = x < visibleRect.x + marginLeft
+
         init {
             background = JBColor.background()
             toolTipText = ""
             addMouseWheelListener { e ->
-                val factor = Math.pow(1.25, -e.preciseWheelRotation)
-                zoomBy(factor, e.x)
+                // Horizontal wheel / trackpad swipes arrive as wheel events with Shift held.
+                if (e.isShiftDown) {
+                    panTo(canvasScroll.viewport.viewPosition.x + (e.preciseWheelRotation * JBUI.scale(40)).roundToInt())
+                } else {
+                    zoomBy(Math.pow(1.25, -e.preciseWheelRotation), e.x)
+                }
             }
+            val panHandler = object : MouseAdapter() {
+                override fun mousePressed(e: MouseEvent) {
+                    dragged = false
+                    dragStartScreenX = if (SwingUtilities.isLeftMouseButton(e) && zoom > 1.0) e.xOnScreen else null
+                    dragStartViewX = canvasScroll.viewport.viewPosition.x
+                }
+
+                override fun mouseDragged(e: MouseEvent) {
+                    // Screen coordinates: the canvas itself moves under the mouse while panning.
+                    val startX = dragStartScreenX ?: return
+                    val dx = e.xOnScreen - startX
+                    if (!dragged && Math.abs(dx) < JBUI.scale(3)) return
+                    dragged = true
+                    cursor = Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR)
+                    panTo(dragStartViewX - dx)
+                }
+
+                override fun mouseReleased(e: MouseEvent) {
+                    dragStartScreenX = null
+                    if (dragged) cursor = Cursor.getDefaultCursor()
+                }
+            }
+            addMouseListener(panHandler)
+            addMouseMotionListener(panHandler)
             addMouseListener(object : MouseAdapter() {
                 override fun mouseClicked(e: MouseEvent) {
+                    if (dragged) return
                     if (e.button == MouseEvent.BUTTON1 && e.clickCount == 1) {
                         val nodeIdx = hitNode(e.x, e.y)
                         if (nodeIdx != null) {
@@ -371,6 +418,7 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         }
 
         private fun hitBand(x: Int, y: Int): ChildSeries? {
+            if (inGutter(x)) return null
             ensureGeometry()
             return bands.lastOrNull { (shape, _, _) -> shape.contains(x.toDouble(), y.toDouble()) }?.second
         }
@@ -391,6 +439,7 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             nodeX.size >= 2 && (nodeX.last() - nodeX.first()) / (nodeX.size - 1) >= 6.0
 
         private fun hitNode(x: Int, y: Int): Int? {
+            if (inGutter(x)) return null
             ensureGeometry()
             if (!markersVisible()) return null
             var best: Int? = null
@@ -546,21 +595,15 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             val plotRight = width - marginRight
             val fm = g2.fontMetrics
 
-            // Gridlines + Y-axis labels on "nice" round values (0, 50K, 100K …).
+            // Gridlines on "nice" round values (0, 50K, 100K …); their labels are painted last, in
+            // a gutter pinned to the left edge of the visible area.
             val step = niceStep(geomRange)
-            var v = Math.ceil(geomMinVal.toDouble() / step).toLong() * step
-            val gridColor = JBColor(Color(0, 0, 0, 28), Color(255, 255, 255, 30))
+            val firstTick = Math.ceil(geomMinVal.toDouble() / step).toLong() * step
+            var v = firstTick
+            g2.color = JBColor(Color(0, 0, 0, 28), Color(255, 255, 255, 30))
             while (v <= geomMinVal + geomRange) {
                 val y = yAt(v)
-                g2.color = gridColor
                 g2.draw(Line2D.Double(plotLeft.toDouble(), y, plotRight.toDouble(), y))
-                g2.color = JBColor.GRAY
-                val label = compactCount(v)
-                g2.drawString(
-                    label,
-                    plotLeft - JBUI.scale(6) - fm.stringWidth(label),
-                    (y + fm.ascent / 2.0 - 1).toInt()
-                )
                 v += step
             }
 
@@ -587,6 +630,23 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
 
             paintNodeMarkers(g2)
             paintCrosshair(g2)
+
+            // Y-axis gutter, pinned to the visible left edge so the labels survive zoom + scroll.
+            // It stops at the plot bottom so the date labels underneath keep scrolling freely.
+            val gutterX = visibleRect.x
+            g2.color = background
+            g2.fillRect(gutterX, 0, marginLeft, plotBottom() + 1)
+            g2.color = JBColor.GRAY
+            v = firstTick
+            while (v <= geomMinVal + geomRange) {
+                val label = compactCount(v)
+                g2.drawString(
+                    label,
+                    gutterX + marginLeft - JBUI.scale(6) - fm.stringWidth(label),
+                    (yAt(v) + fm.ascent / 2.0 - 1).toInt()
+                )
+                v += step
+            }
         }
 
         private fun dateAt(i: Int): String =
