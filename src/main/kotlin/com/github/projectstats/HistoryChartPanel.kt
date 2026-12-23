@@ -17,6 +17,7 @@ import java.awt.geom.Path2D
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import javax.swing.*
 import kotlin.math.max
 import kotlin.math.min
@@ -37,10 +38,12 @@ enum class HistoryXScale(val display: String) {
  * can drive either component through the same breadcrumb row).
  *
  * Single-click on a band drills into it, collapsing through any chain of directories that have
- * only one child (same convention as [TreemapPanel]). Right-click pops one level. Hovering a
- * commit node shows a detailed per-commit tooltip; clicking it opens the commit in the IDE's Git
- * log tool window via [onOpenCommit]. Hovering elsewhere on a band shows a simpler
- * name/value-at-nearest-commit tooltip.
+ * only one child (same convention as [TreemapPanel]). Right-click pops one level. Clicking a
+ * commit node opens the commit in the IDE's Git log tool window via [onOpenCommit].
+ *
+ * There are no tooltips: moving the mouse snaps a crosshair to the nearest commit and instantly
+ * updates the readout strip above the chart (date, hash, total, band under the mouse) and the
+ * legend, which shows every series' value at that commit instead of at HEAD.
  */
 class HistoryChartPanel : JPanel(BorderLayout()) {
 
@@ -88,9 +91,100 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         horizontalScrollBarPolicy = JBScrollPane.HORIZONTAL_SCROLLBAR_NEVER
     }
 
+    // Hover state, shared by the canvas (crosshair, band dimming), the readout strip and the legend.
+    /** Index of the commit nearest the mouse, or -1 when the mouse is outside the chart. */
+    private var hoverIdx = -1
+
+    /** Name of the band under the mouse, if any. */
+    private var hoverBandName: String? = null
+
+    /** True when the mouse is on a commit node marker (a click opens the commit). */
+    private var hoverOnNode = false
+    private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+
+    // Readout strip above the chart: commit + total + band under the mouse, updated on every move.
+    private val readoutCommit = JBLabel(" ")
+    private val readoutTotal = JBLabel(" ")
+    private val readoutBand = JBLabel(" ").apply { iconTextGap = JBUI.scale(6) }
+    private val readoutHint = JBLabel(" ").apply { foreground = UIUtil.getContextHelpForeground() }
+
+    private class LegendEntry(val child: ChildSeries, val row: JComponent, val value: JBLabel)
+
+    /** Legend rows by series name, so hovering the chart can show per-series values at the hovered commit. */
+    private val legendEntries = HashMap<String, LegendEntry>()
+    private var legendHoverRow: JComponent? = null
+
     init {
+        val readoutLeft = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(14), 0)).apply {
+            isOpaque = false
+            add(readoutCommit)
+            add(readoutTotal)
+            add(readoutBand)
+        }
+        val readout = JPanel(BorderLayout()).apply {
+            border = JBUI.Borders.empty(2, 0, 4, 8)
+            add(readoutLeft, BorderLayout.CENTER)
+            add(readoutHint, BorderLayout.EAST)
+        }
+        add(readout, BorderLayout.NORTH)
         add(canvasScroll, BorderLayout.CENTER)
         add(legendScroll, BorderLayout.EAST)
+        updateReadout()
+    }
+
+    private fun setHover(idx: Int, band: String?, onNode: Boolean) {
+        if (idx == hoverIdx && band == hoverBandName && onNode == hoverOnNode) return
+        hoverIdx = idx
+        hoverBandName = band
+        hoverOnNode = onNode
+        updateReadout()
+        canvas.repaint()
+    }
+
+    /** Syncs the readout strip and the legend values with the current hover state. */
+    private fun updateReadout() {
+        val i = hoverIdx
+        val commit = series.commits.getOrNull(i)
+        val hoverRow = if (commit != null) legendEntries[hoverBandName]?.row else null
+        if (hoverRow !== legendHoverRow) {
+            legendHoverRow?.isOpaque = false
+            legendHoverRow?.repaint()
+            hoverRow?.isOpaque = true
+            hoverRow?.repaint()
+            legendHoverRow = hoverRow
+        }
+        if (commit == null) {
+            readoutCommit.foreground = UIUtil.getContextHelpForeground()
+            readoutCommit.text =
+                if (series.commits.isEmpty()) " " else CodeScapeBundle.message("history.readout.idle")
+            readoutTotal.text = " "
+            readoutBand.icon = null
+            readoutBand.text = " "
+            readoutHint.text = " "
+            for (e in legendEntries.values) e.value.text = compactCount(e.child.values.lastOrNull() ?: 0L)
+            return
+        }
+        val date = Instant.ofEpochSecond(commit.epochSeconds).atZone(ZoneId.systemDefault()).format(dateFmt)
+        val total = canvas.totalAt(i)
+        readoutCommit.foreground = UIUtil.getLabelForeground()
+        readoutCommit.text = "$date  ${commit.sha.take(7)}"
+        readoutTotal.text = CodeScapeBundle.message("history.readout.total", "%,d".format(total))
+        val band = legendEntries[hoverBandName]?.child
+        if (band != null) {
+            val v = band.values.getOrElse(i) { 0L }
+            val share = if (total > 0) String.format(Locale.US, "  ·  %.1f%%", 100.0 * v / total) else ""
+            readoutBand.icon = ColorIcon(10, 10, hashColor(band.name), true)
+            readoutBand.text = "${band.name}  ${"%,d".format(v)}$share"
+        } else {
+            readoutBand.icon = null
+            readoutBand.text = " "
+        }
+        readoutHint.text = when {
+            hoverOnNode -> CodeScapeBundle.message("history.tooltip.open")
+            band?.hasChildren == true -> CodeScapeBundle.message("history.readout.drill")
+            else -> " "
+        }
+        for (e in legendEntries.values) e.value.text = compactCount(e.child.values.getOrElse(i) { 0L })
     }
 
     /**
@@ -196,6 +290,8 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
 
     private fun rebuildLegend() {
         legend.removeAll()
+        legendEntries.clear()
+        legendHoverRow = null
         fun lastValue(c: ChildSeries) = c.values.lastOrNull() ?: 0L
         val sorted = series.children.sortedByDescending { lastValue(it) }
         // Series with nothing in them at HEAD (deleted dirs) are noise — fold them away by default.
@@ -220,6 +316,8 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             }
             legend.add(toggle)
         }
+        // Rows were rebuilt with HEAD values; re-apply the hovered commit's values if there is one.
+        updateReadout()
         legend.revalidate()
         legend.repaint()
     }
@@ -247,6 +345,9 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         }
         return JPanel(BorderLayout(JBUI.scale(2), 0)).apply {
             isOpaque = false
+            // Only painted while this series' band is under the mouse in the chart (see updateReadout).
+            background = JBUI.CurrentTheme.List.Hover.background(true)
+            legendEntries[child.name] = LegendEntry(child, this, value)
             border = JBUI.Borders.empty(1, 0)
             alignmentX = Component.LEFT_ALIGNMENT
             add(check, BorderLayout.WEST)
@@ -323,9 +424,11 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         /** Per-commit stack height of the series that are currently visible (== series.total unless some are hidden). */
         private var geomTotals: LongArray = LongArray(0)
 
-        /** Commit index under the mouse (for the crosshair), or -1. */
-        private var hoverIdx = -1
-        private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        /** Stack height of the visible series at commit [i] (what the total line shows). */
+        fun totalAt(i: Int): Long {
+            ensureGeometry()
+            return geomTotals.getOrNull(i) ?: series.total.getOrElse(i) { 0L }
+        }
 
         /** Drag-to-pan state: screen X / view X at mouse press, and whether the press turned into a drag. */
         private var dragStartScreenX: Int? = null
@@ -337,7 +440,6 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
 
         init {
             background = JBColor.background()
-            toolTipText = ""
             addMouseWheelListener { e ->
                 // Horizontal wheel / trackpad swipes arrive as wheel events with Shift held.
                 if (e.isShiftDown) {
@@ -386,21 +488,13 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
                 }
             })
             addMouseListener(object : MouseAdapter() {
-                override fun mouseExited(e: MouseEvent) {
-                    if (hoverIdx != -1) {
-                        hoverIdx = -1
-                        repaint()
-                    }
-                }
+                override fun mouseExited(e: MouseEvent) = setHover(-1, null, false)
             })
             addMouseMotionListener(object : MouseMotionAdapter() {
                 override fun mouseMoved(e: MouseEvent) {
-                    val idx = nearestIndex(e.x)
-                    if (idx != hoverIdx) {
-                        hoverIdx = idx
-                        repaint()
-                    }
-                    val newCursor = if (hitNode(e.x, e.y) != null) {
+                    val onNode = hitNode(e.x, e.y) != null
+                    setHover(nearestIndex(e.x), hitBand(e.x, e.y)?.name, onNode)
+                    val newCursor = if (onNode) {
                         Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
                     } else {
                         Cursor.getDefaultCursor()
@@ -417,10 +511,40 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             repaint()
         }
 
+        /**
+         * Band under the point. Runs on every mouse move, so instead of testing each band's full
+         * outline it interpolates the stack between the two commits around [x] — O(bands), not
+         * O(bands × commits) — which is exactly the straight segment the band shapes draw there.
+         */
         private fun hitBand(x: Int, y: Int): ChildSeries? {
             if (inGutter(x)) return null
             ensureGeometry()
-            return bands.lastOrNull { (shape, _, _) -> shape.contains(x.toDouble(), y.toDouble()) }?.second
+            val n = nodeX.size
+            val right = lowerBound(x.toDouble())
+            if (right >= n) return null
+            val left: Int
+            val f: Double
+            if (nodeX[right] == x.toDouble()) {
+                left = right
+                f = 0.0
+            } else {
+                if (right == 0) return null
+                left = right - 1
+                f = (x - nodeX[left]) / (nodeX[right] - nodeX[left])
+            }
+            var baseL = 0L
+            var baseR = 0L
+            var hit: ChildSeries? = null
+            for ((_, child, _) in bands) {
+                val topL = baseL + child.values[left]
+                val topR = baseR + child.values[right]
+                val yBase = yAt(baseL) + (yAt(baseR) - yAt(baseL)) * f
+                val yTop = yAt(topL) + (yAt(topR) - yAt(topL)) * f
+                if (y >= min(yBase, yTop) && y <= max(yBase, yTop) && yBase != yTop) hit = child
+                baseL = topL
+                baseR = topR
+            }
+            return hit
         }
 
         /** First index whose node X is >= [x] (== size if none). Relies on [nodeX] being sorted. */
@@ -465,37 +589,6 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             if (right == n) return n - 1
             val left = right - 1
             return if (mouseX - nodeX[left] <= nodeX[right] - mouseX) left else right
-        }
-
-        override fun getToolTipText(event: MouseEvent): String? {
-            val n = series.commits.size
-            if (n == 0) return null
-            val nodeIdx = hitNode(event.x, event.y)
-            if (nodeIdx != null) return commitTooltip(nodeIdx)
-
-            val i = nearestIndex(event.x)
-            if (i < 0) return null
-            val band = hitBand(event.x, event.y)
-            return if (band != null) {
-                "<html><b>${band.name}</b><br>${compactCount(band.values[i])}</html>"
-            } else {
-                "<html>Total: ${compactCount(geomTotals.getOrElse(i) { series.total[i] })}</html>"
-            }
-        }
-
-        private fun commitTooltip(i: Int): String {
-            val commit = series.commits[i]
-            val date = Instant.ofEpochSecond(commit.epochSeconds).atZone(ZoneId.systemDefault()).format(dateFmt)
-            val sb = StringBuilder("<html><b>$date</b> (${commit.sha.take(7)})<br>")
-            sb.append("Total: ${compactCount(geomTotals.getOrElse(i) { series.total[i] })}<br>")
-            val shown = series.children.filter { it.name !in hidden }.sortedByDescending { it.values[i] }
-            for (child in shown.take(8)) {
-                sb.append("${child.name}: ${compactCount(child.values[i])}<br>")
-            }
-            if (shown.size > 8) sb.append("&hellip; ${shown.size - 8} more")
-            sb.append("<br><i>${CodeScapeBundle.message("history.tooltip.open")}</i>")
-            sb.append("</html>")
-            return sb.toString()
         }
 
         private fun plotBottom(): Int = height - marginBottom
@@ -610,11 +703,14 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             // X-axis date labels, thinned out to what fits.
             paintDateAxis(g2, plotLeft, plotRight)
 
-            val dim = highlightName != null
+            // The legend highlight dims the rest strongly; hovering a band in the chart only slightly,
+            // so the neighbouring bands stay readable while the mouse moves across them.
+            val focusName = highlightName ?: hoverBandName
+            val dimAlpha = if (highlightName != null) 0.3f else 0.6f
             for ((path, child, _) in bands) {
                 val prev = g2.composite
-                if (dim && child.name != highlightName) {
-                    g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.3f)
+                if (focusName != null && child.name != focusName) {
+                    g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, dimAlpha)
                 }
                 g2.color = hashColor(child.name)
                 g2.fill(path)
@@ -676,12 +772,28 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             }
         }
 
-        /** Vertical guide + dot on the commit nearest the mouse. */
+        /** Vertical guide on the commit nearest the mouse, with a dot on every band boundary and the total. */
         private fun paintCrosshair(g2: Graphics2D) {
             val i = hoverIdx
             if (i < 0 || i >= nodeX.size) return
             g2.color = JBColor(Color(0, 0, 0, 70), Color(255, 255, 255, 80))
             g2.draw(Line2D.Double(nodeX[i], marginTop.toDouble(), nodeX[i], plotBottom().toDouble()))
+            // Small dots where the guide crosses the top of each (non-empty) band.
+            val br = 2.0
+            var running = 0L
+            val dot = Ellipse2D.Double()
+            for ((_, child, _) in bands) {
+                val v = child.values.getOrElse(i) { 0L }
+                running += v
+                if (v == 0L) continue
+                val y = yAt(running)
+                dot.setFrame(nodeX[i] - br - 1, y - br - 1, (br + 1) * 2, (br + 1) * 2)
+                g2.color = JBColor.background()
+                g2.fill(dot)
+                dot.setFrame(nodeX[i] - br, y - br, br * 2, br * 2)
+                g2.color = hashColor(child.name).darker()
+                g2.fill(dot)
+            }
             val r = nodeMarkerRadius + 1.5
             g2.color = JBColor.background()
             g2.fill(Ellipse2D.Double(nodeX[i] - r - 1, nodeY[i] - r - 1, (r + 1) * 2, (r + 1) * 2))
