@@ -1,9 +1,12 @@
 package com.github.projectstats
 
 import com.intellij.ui.JBColor
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
+import com.intellij.util.ui.ColorIcon
 import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import java.awt.*
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
@@ -14,10 +17,7 @@ import java.awt.geom.Path2D
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import javax.swing.BorderFactory
-import javax.swing.BoxLayout
-import javax.swing.JPanel
-import javax.swing.Scrollable
+import javax.swing.*
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -81,7 +81,7 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
     }
     private val legendScroll = JBScrollPane(legend).apply {
         border = BorderFactory.createEmptyBorder()
-        preferredSize = Dimension(180, 0)
+        preferredSize = Dimension(JBUI.scale(230), 0)
         horizontalScrollBarPolicy = JBScrollPane.HORIZONTAL_SCROLLBAR_NEVER
     }
 
@@ -178,32 +178,89 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         canvas.invalidateGeometry()
     }
 
+    /** Series the user unticked in the legend; they're removed from the stack entirely. */
+    private val hidden = HashSet<String>()
+    private var showEmptySeries = false
+
+    /** Series under the mouse in the legend; everything else is dimmed in the chart. */
+    private var highlightName: String? = null
+
+    private fun setHighlight(name: String?) {
+        if (highlightName == name) return
+        highlightName = name
+        canvas.repaint()
+    }
+
     private fun rebuildLegend() {
         legend.removeAll()
-        for (child in series.children) {
-            val swatch = JPanel().apply {
-                background = hashColor(child.name)
-                preferredSize = Dimension(10, 10)
-                maximumSize = Dimension(10, 10)
-            }
-            val label = JBLabel("${child.name}: ${compactCount(child.values.lastOrNull() ?: 0L)}").apply {
-                font = font.deriveFont(11f)
-            }
-            val row = JPanel(FlowLayout(FlowLayout.LEFT, 4, 1)).apply {
-                add(swatch)
-                add(label)
-                toolTipText = if (child.hasChildren) "Click to drill into ${child.name}" else child.name
-                if (child.hasChildren) cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+        fun lastValue(c: ChildSeries) = c.values.lastOrNull() ?: 0L
+        val sorted = series.children.sortedByDescending { lastValue(it) }
+        // Series with nothing in them at HEAD (deleted dirs) are noise — fold them away by default.
+        val (live, empty) = sorted.partition { lastValue(it) > 0 || it.name in hidden }
+        live.forEach { legend.add(legendRow(it)) }
+        if (empty.isNotEmpty()) {
+            if (showEmptySeries) empty.forEach { legend.add(legendRow(it)) }
+            val toggle = JBLabel(
+                if (showEmptySeries) CodeScapeBundle.message("history.legend.hidezero")
+                else "${CodeScapeBundle.message("history.legend.showall")} (${empty.size})",
+            ).apply {
+                foreground = JBUI.CurrentTheme.Link.Foreground.ENABLED
+                cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                border = JBUI.Borders.empty(6, 4, 2, 4)
+                alignmentX = Component.LEFT_ALIGNMENT
                 addMouseListener(object : MouseAdapter() {
                     override fun mouseClicked(e: MouseEvent) {
-                        if (child.hasChildren) drillInto(child.name)
+                        showEmptySeries = !showEmptySeries
+                        rebuildLegend()
                     }
                 })
             }
-            legend.add(row)
+            legend.add(toggle)
         }
         legend.revalidate()
         legend.repaint()
+    }
+
+    private fun legendRow(child: ChildSeries): JComponent {
+        val isHidden = child.name in hidden
+        val check = JBCheckBox().apply {
+            isSelected = !isHidden
+            isOpaque = false
+            toolTipText = CodeScapeBundle.message("history.legend.hint")
+            addActionListener {
+                if (isSelected) hidden.remove(child.name) else hidden.add(child.name)
+                canvas.invalidateGeometry()
+                rebuildLegend()
+            }
+        }
+        val name = JBLabel(child.name, ColorIcon(10, 10, hashColor(child.name), true), JBLabel.LEFT).apply {
+            iconTextGap = JBUI.scale(6)
+            if (isHidden) foreground = UIUtil.getContextHelpForeground()
+            toolTipText = if (child.hasChildren) "${child.name} — click to drill in" else child.name
+            if (child.hasChildren) cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+        }
+        val value = JBLabel(compactCount(child.values.lastOrNull() ?: 0L)).apply {
+            foreground = UIUtil.getContextHelpForeground()
+        }
+        return JPanel(BorderLayout(JBUI.scale(2), 0)).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(1, 0)
+            alignmentX = Component.LEFT_ALIGNMENT
+            add(check, BorderLayout.WEST)
+            add(name, BorderLayout.CENTER)
+            add(value, BorderLayout.EAST)
+            maximumSize = Dimension(Int.MAX_VALUE, preferredSize.height)
+            val hover = object : MouseAdapter() {
+                override fun mouseEntered(e: MouseEvent) = setHighlight(child.name)
+                override fun mouseExited(e: MouseEvent) = setHighlight(null)
+                override fun mouseClicked(e: MouseEvent) {
+                    if (child.hasChildren && e.source !== check) drillInto(child.name)
+                }
+            }
+            addMouseListener(hover)
+            name.addMouseListener(hover)
+            value.addMouseListener(hover)
+        }
     }
 
     /** Zooms the X axis by [factor], keeping the content under [mouseX] (canvas coords) stationary. */
@@ -246,12 +303,18 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         /** Commit node positions on the total line. [nodeX] is non-decreasing (commits are time-sorted). */
         private var nodeX: DoubleArray = DoubleArray(0)
         private var nodeY: DoubleArray = DoubleArray(0)
-        private val marginLeft = 60
-        private val marginRight = 12
-        private val marginTop = 10
-        private val marginBottom = 10
+        private val marginLeft = JBUI.scale(52)
+        private val marginRight = JBUI.scale(16)
+        private val marginTop = JBUI.scale(12)
+        private val marginBottom = JBUI.scale(24)
         private val nodeHitRadius = 6.0
-        private val nodeMarkerRadius = 2.5
+        private val nodeMarkerRadius = 2.0
+
+        /** Per-commit stack height of the series that are currently visible (== series.total unless some are hidden). */
+        private var geomTotals: LongArray = LongArray(0)
+
+        /** Commit index under the mouse (for the crosshair), or -1. */
+        private var hoverIdx = -1
         private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
 
         init {
@@ -275,8 +338,21 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
                     }
                 }
             })
+            addMouseListener(object : MouseAdapter() {
+                override fun mouseExited(e: MouseEvent) {
+                    if (hoverIdx != -1) {
+                        hoverIdx = -1
+                        repaint()
+                    }
+                }
+            })
             addMouseMotionListener(object : MouseMotionAdapter() {
                 override fun mouseMoved(e: MouseEvent) {
+                    val idx = nearestIndex(e.x)
+                    if (idx != hoverIdx) {
+                        hoverIdx = idx
+                        repaint()
+                    }
                     val newCursor = if (hitNode(e.x, e.y) != null) {
                         Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
                     } else {
@@ -311,8 +387,12 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         }
 
         /** Index of the commit node under (or within [nodeHitRadius] of) the given point, if any. */
+        private fun markersVisible(): Boolean =
+            nodeX.size >= 2 && (nodeX.last() - nodeX.first()) / (nodeX.size - 1) >= 6.0
+
         private fun hitNode(x: Int, y: Int): Int? {
             ensureGeometry()
+            if (!markersVisible()) return null
             var best: Int? = null
             var bestDist = nodeHitRadius
             var i = lowerBound(x - nodeHitRadius)
@@ -350,7 +430,7 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             return if (band != null) {
                 "<html><b>${band.name}</b><br>${compactCount(band.values[i])}</html>"
             } else {
-                "<html>Total: ${compactCount(series.total[i])}</html>"
+                "<html>Total: ${compactCount(geomTotals.getOrElse(i) { series.total[i] })}</html>"
             }
         }
 
@@ -358,12 +438,13 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             val commit = series.commits[i]
             val date = Instant.ofEpochSecond(commit.epochSeconds).atZone(ZoneId.systemDefault()).format(dateFmt)
             val sb = StringBuilder("<html><b>$date</b> (${commit.sha.take(7)})<br>")
-            sb.append("Total: ${compactCount(series.total[i])}<br>")
-            for (child in series.children.take(8)) {
+            sb.append("Total: ${compactCount(geomTotals.getOrElse(i) { series.total[i] })}<br>")
+            val shown = series.children.filter { it.name !in hidden }.sortedByDescending { it.values[i] }
+            for (child in shown.take(8)) {
                 sb.append("${child.name}: ${compactCount(child.values[i])}<br>")
             }
-            if (series.children.size > 8) sb.append("&hellip; ${series.children.size - 8} more")
-            sb.append("<br><i>Click to open in Git log</i>")
+            if (shown.size > 8) sb.append("&hellip; ${shown.size - 8} more")
+            sb.append("<br><i>${CodeScapeBundle.message("history.tooltip.open")}</i>")
             sb.append("</html>")
             return sb.toString()
         }
@@ -396,8 +477,12 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             val plotLeft = marginLeft
             val plotW = (width - marginRight - plotLeft).coerceAtLeast(1)
 
-            val maxVal = max(1L, s.total.maxOrNull() ?: 0L)
-            geomMinVal = min(0L, s.total.minOrNull() ?: 0L)
+            val vis = s.children.filter { it.name !in hidden }
+            val totals = if (hidden.isEmpty()) s.total else LongArray(n) { i -> vis.sumOf { it.values[i] } }
+            geomTotals = totals
+
+            val maxVal = max(1L, totals.maxOrNull() ?: 0L)
+            geomMinVal = min(0L, totals.minOrNull() ?: 0L)
             geomRange = (maxVal - geomMinVal).coerceAtLeast(1L)
 
             val minT = s.commits.first().epochSeconds
@@ -413,8 +498,8 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
 
             // Stacked bands, bottom-up.
             val runningBase = LongArray(n)
-            val placed = ArrayList<Triple<Path2D.Double, ChildSeries, Int>>(s.children.size)
-            for ((idx, child) in s.children.withIndex()) {
+            val placed = ArrayList<Triple<Path2D.Double, ChildSeries, Int>>(vis.size)
+            for ((idx, child) in vis.withIndex()) {
                 val path = Path2D.Double(Path2D.WIND_NON_ZERO, 2 * n + 1)
                 for (i in 0 until n) {
                     val y = yAt(runningBase[i] + child.values[i])
@@ -433,7 +518,7 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
             val total = Path2D.Double(Path2D.WIND_NON_ZERO, n)
             val ys = DoubleArray(n)
             for (i in 0 until n) {
-                val y = yAt(s.total[i])
+                val y = yAt(totals[i])
                 ys[i] = y
                 if (i == 0) total.moveTo(xs[i], y) else total.lineTo(xs[i], y)
             }
@@ -449,47 +534,99 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
 
             ensureGeometry()
             val n = series.commits.size
+            g2.font = JBUI.Fonts.smallFont()
             if (n == 0) {
                 g2.color = JBColor.GRAY
-                g2.drawString("No history scanned yet", marginLeft, height / 2)
+                val msg = CodeScapeBundle.message("history.empty")
+                g2.drawString(msg, (width - g2.fontMetrics.stringWidth(msg)) / 2, height / 2)
                 return
             }
 
             val plotLeft = marginLeft
             val plotRight = width - marginRight
+            val fm = g2.fontMetrics
 
-            // Gridlines + Y-axis labels at 0%, 50%, 100% of the value range.
-            g2.color = JBColor.border()
-            g2.font = g2.font.deriveFont(10f)
-            for (frac in listOf(0.0, 0.5, 1.0)) {
-                val v = geomMinVal + (geomRange * frac).toLong()
+            // Gridlines + Y-axis labels on "nice" round values (0, 50K, 100K …).
+            val step = niceStep(geomRange)
+            var v = Math.ceil(geomMinVal.toDouble() / step).toLong() * step
+            val gridColor = JBColor(Color(0, 0, 0, 28), Color(255, 255, 255, 30))
+            while (v <= geomMinVal + geomRange) {
                 val y = yAt(v)
+                g2.color = gridColor
                 g2.draw(Line2D.Double(plotLeft.toDouble(), y, plotRight.toDouble(), y))
                 g2.color = JBColor.GRAY
-                g2.drawString(compactCount(v), 2, (y + 4).toInt())
-                g2.color = JBColor.border()
+                val label = compactCount(v)
+                g2.drawString(
+                    label,
+                    plotLeft - JBUI.scale(6) - fm.stringWidth(label),
+                    (y + fm.ascent / 2.0 - 1).toInt()
+                )
+                v += step
             }
 
+            // X-axis date labels, thinned out to what fits.
+            paintDateAxis(g2, plotLeft, plotRight)
+
+            val dim = highlightName != null
             for ((path, child, _) in bands) {
+                val prev = g2.composite
+                if (dim && child.name != highlightName) {
+                    g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.3f)
+                }
                 g2.color = hashColor(child.name)
                 g2.fill(path)
+                g2.composite = prev
             }
 
-            // Bold total line along the stack top.
-            g2.color = JBColor.foreground()
-            g2.stroke = BasicStroke(1.8f)
+            // Thin total line along the stack top.
+            val fg = JBColor.foreground()
+            g2.color = Color(fg.red, fg.green, fg.blue, 190)
+            g2.stroke = BasicStroke(1.3f)
             totalPath?.let { g2.draw(it) }
             g2.stroke = BasicStroke(1f)
 
             paintNodeMarkers(g2)
+            paintCrosshair(g2)
+        }
 
-            // Date range footer.
+        private fun dateAt(i: Int): String =
+            Instant.ofEpochSecond(series.commits[i].epochSeconds).atZone(ZoneId.systemDefault()).format(dateFmt)
+
+        private fun paintDateAxis(g2: Graphics2D, plotLeft: Int, plotRight: Int) {
+            val n = series.commits.size
+            if (n < 2) return
+            val fm = g2.fontMetrics
+            val labelW = fm.stringWidth("0000-00-00") + JBUI.scale(24)
+            val ticks = ((plotRight - plotLeft) / labelW).coerceIn(1, 12)
+            val minT = series.commits.first().epochSeconds
+            val maxT = series.commits.last().epochSeconds
             g2.color = JBColor.GRAY
-            val first = series.commits.first()
-            val last = series.commits.last()
-            val firstDate = Instant.ofEpochSecond(first.epochSeconds).atZone(ZoneId.systemDefault()).format(dateFmt)
-            val lastDate = Instant.ofEpochSecond(last.epochSeconds).atZone(ZoneId.systemDefault()).format(dateFmt)
-            g2.drawString("$firstDate → $lastDate  (${n} commits)", plotLeft, height - 1)
+            for (k in 0..ticks) {
+                val f = k.toDouble() / ticks
+                val x = plotLeft + (plotRight - plotLeft) * f
+                val text = if (xScale == HistoryXScale.TIME) {
+                    Instant.ofEpochSecond(minT + ((maxT - minT) * f).toLong()).atZone(ZoneId.systemDefault())
+                        .format(dateFmt)
+                } else {
+                    dateAt(Math.round(f * (n - 1)).toInt())
+                }
+                val tw = fm.stringWidth(text)
+                val tx = (x - tw / 2).coerceIn(plotLeft.toDouble() - tw / 2, (plotRight - tw).toDouble() + tw / 2)
+                g2.drawString(text, tx.toInt().coerceAtLeast(0), height - JBUI.scale(6))
+            }
+        }
+
+        /** Vertical guide + dot on the commit nearest the mouse. */
+        private fun paintCrosshair(g2: Graphics2D) {
+            val i = hoverIdx
+            if (i < 0 || i >= nodeX.size) return
+            g2.color = JBColor(Color(0, 0, 0, 70), Color(255, 255, 255, 80))
+            g2.draw(Line2D.Double(nodeX[i], marginTop.toDouble(), nodeX[i], plotBottom().toDouble()))
+            val r = nodeMarkerRadius + 1.5
+            g2.color = JBColor.background()
+            g2.fill(Ellipse2D.Double(nodeX[i] - r - 1, nodeY[i] - r - 1, (r + 1) * 2, (r + 1) * 2))
+            g2.color = JBColor.foreground()
+            g2.fill(Ellipse2D.Double(nodeX[i] - r, nodeY[i] - r, r * 2, r * 2))
         }
 
         /**
@@ -500,6 +637,8 @@ class HistoryChartPanel : JPanel(BorderLayout()) {
         private fun paintNodeMarkers(g2: Graphics2D) {
             val xs = nodeX
             val ys = nodeY
+            // Markers are only useful once commits are spread out; otherwise they merge into a thick blob.
+            if (!markersVisible()) return
             val clip = g2.clipBounds
             val start = if (clip != null) lowerBound(clip.x - nodeMarkerRadius - 1) else 0
             val endX = if (clip != null) clip.x + clip.width + nodeMarkerRadius + 1 else Double.MAX_VALUE

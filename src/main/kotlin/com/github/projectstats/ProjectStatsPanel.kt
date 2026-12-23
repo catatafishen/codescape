@@ -1,106 +1,103 @@
 package com.github.projectstats
 
+import com.intellij.icons.AllIcons
 import com.intellij.ide.projectView.ProjectView
+import com.intellij.ide.util.PropertiesComponent
+import com.intellij.openapi.actionSystem.*
+import com.intellij.openapi.actionSystem.ex.ComboBoxAction
+import com.intellij.openapi.actionSystem.ex.CustomComponentAction
+import com.intellij.openapi.actionSystem.impl.ActionButtonWithText
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
+import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.guessProjectDir
-import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.ui.JBColor
-import com.intellij.ui.OnePixelSplitter
-import com.intellij.ui.components.JBCheckBox
+import com.intellij.ui.*
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBPanelWithEmptyText
 import com.intellij.ui.components.breadcrumbs.Breadcrumbs
 import com.intellij.ui.components.breadcrumbs.Crumb
-import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import java.awt.*
+import java.awt.datatransfer.StringSelection
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import javax.swing.*
-import javax.swing.event.ChangeEvent
-import javax.swing.table.AbstractTableModel
-import javax.swing.table.DefaultTableCellRenderer
-import javax.swing.table.TableRowSorter
+import javax.swing.JComponent
+import javax.swing.JPanel
+import javax.swing.Timer
+import javax.swing.event.DocumentEvent
 
+/**
+ * The CodeScape tool window content.
+ *
+ * Layout (top → bottom): one action toolbar (views, group-by / metric / filter dropdowns, columns,
+ * coverage, refresh) → breadcrumbs + name filter → the active view (Overview: treemap + tree-table,
+ * or History: size-over-time chart).
+ */
 class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
 
-    private val groupByBox = ComboBox(GroupBy.entries.toTypedArray()).apply { selectedItem = GroupBy.DIRECTORY }
-    private val metricBox = ComboBox(Metric.entries.toTypedArray()).apply { selectedItem = Metric.LOC }
-    private val includeTests = JBCheckBox("Tests", true)
-    private val includeGenerated = JBCheckBox("Generated", false)
-    private val includeResources = JBCheckBox("Resources", true)
-    private val includeOther = JBCheckBox("Other", true)
+    private enum class View { OVERVIEW, HISTORY }
 
-    // Maps each crumb to the drill depth it should navigate to (0 = project root).
+    // ---- user-facing state (persisted per project) ----
+    private var view = View.OVERVIEW
+    private var groupBy: GroupBy = GroupBy.DIRECTORY
+    private var metric: Metric = Metric.LOC
+    private var includeTests = true
+    private var includeGenerated = false
+    private var includeResources = true
+    private var includeOther = true
+    private var extras: Set<ExtraColumn> = ExtraColumn.DEFAULT
+    private var query = ""
+    private var xScale: HistoryXScale = HistoryXScale.INDEX
+
+    // ---- widgets ----
+    private val treemap = TreemapPanel()
+    private val stackedBar = StackedBarPanel()
+    private val statsTable = StatsTreeTable()
+    private val historyChart = HistoryChartPanel()
+    private val searchField = SearchTextField(false)
+    private val searchDebounce = Timer(180) { applySearch() }.apply { isRepeats = false }
+
+    private val emptyPanel = JBPanelWithEmptyText()
+    private val loadingPanel = JBPanelWithEmptyText()
+    private val errorPanel = JBPanelWithEmptyText()
+    private val overviewHost = JPanel(CardLayout())
+    private val mainViewHost = JPanel(CardLayout())
+
     private val crumbTargets = IdentityHashMap<Crumb, Int>()
     private val breadcrumbs = Breadcrumbs().apply {
-        preferredSize = Dimension(400, 22)
-        background = JBColor.background()
-        isOpaque = true
+        isOpaque = false
         onSelect { crumb, _ ->
             val target = crumbTargets[crumb] ?: return@onSelect
-            if ((groupByBox.selectedItem as? GroupBy) == GroupBy.HISTORY) historyChart.popToDepth(target)
-            else treemap.popToDepth(target)
+            if (view == View.HISTORY) historyChart.popToDepth(target) else treemap.popToDepth(target)
         }
     }
     private val breadcrumbRow = JPanel(BorderLayout()).apply {
-        border = JBUI.Borders.emptyTop(2)
+        isOpaque = false
         isVisible = false
-        isOpaque = true
-        background = JBColor.background()
-        preferredSize = Dimension(0, 24)
-        add(JLabel("Path: ").apply { border = JBUI.Borders.emptyRight(4) }, BorderLayout.WEST)
         add(breadcrumbs, BorderLayout.CENTER)
     }
-
-    private val treemap = TreemapPanel()
-    private val stackedBar = StackedBarPanel()
-    private val tableModel = StatsTableModel()
-    private val table = JBTable(tableModel)
-    private val totalsModel = TotalsTableModel()
-    private val totalsTable = object : JBTable(totalsModel) {
-        // Overriding columnMarginChanged to skip revalidate() prevents a repaint feedback loop.
-        // The shared columnModel fires this on every column resize from the main table's viewport
-        // layout; the default resizeAndRepaint() calls revalidate() which propagates to the root
-        // pane and re-triggers JBScrollPane layout, which may resize the viewport again → loop.
-        override fun columnMarginChanged(e: ChangeEvent) {
-            if (isEditing) cellEditor?.cancelCellEditing()
-            repaint()
-        }
+    private val secondRow = JPanel(BorderLayout()).apply {
+        border = JBUI.Borders.empty(2, 8, 4, 8)
+        add(breadcrumbRow, BorderLayout.CENTER)
+        add(searchField, BorderLayout.EAST)
     }
 
-    private val treemapCard = JPanel(CardLayout())
-    private val tableCard = JPanel(CardLayout())
+    private lateinit var leftToolbar: ActionToolbar
+    private lateinit var rightToolbar: ActionToolbar
 
-    private val historyChart = HistoryChartPanel()
-    private var historyData: HistoryData = HistoryData(emptyList())
-    private val historyStopRequested = AtomicBoolean(false)
-
-    /** Newest history batch produced by the background scan that the EDT hasn't applied yet. */
-    private val pendingHistory = AtomicReference<HistoryChartPanel.PreparedHistory?>(null)
-    private var historyScanning = false
-    private var historyScanStarted = false
-    private val historyStatusLabel = JBLabel(" ")
-    private val historyProgressBar = JProgressBar().apply {
-        isIndeterminate = true
-        isVisible = false
-        preferredSize = Dimension(140, preferredSize.height)
-    }
-    private val historyStopButton = JButton("Stop").apply { isEnabled = false }
-    private val historyScaleBox = ComboBox(HistoryXScale.entries.toTypedArray()).apply {
-        selectedItem = HistoryXScale.INDEX
-    }
-    private val mainViewHost = JPanel(CardLayout())
-
+    // ---- scan state ----
     private var scanResult: ScanResult? = null
+    private var scanError: String? = null
     private var rootGroups: List<StatGroup> = emptyList()
-    private var currentColorFn: (StatGroup) -> Color = { JBColor.GRAY }
+    private var currentColorFn: (StatGroup) -> Color = { Palette.MUTED }
     var isScanning: Boolean = false
         private set
     private var rescanRequested = false
@@ -108,184 +105,397 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     private var lastGroupBy: GroupBy? = null
     private var lastMetric: Metric? = null
 
-    companion object {
-        private const val CARD_EMPTY = "empty"
-        private const val CARD_DATA = "data"
-        private const val CARD_MAIN_DATA = "main"
-        private const val CARD_MAIN_HISTORY = "history"
+    // ---- history state ----
+    private var historyData: HistoryData = HistoryData(emptyList())
+    private val historyStopRequested = AtomicBoolean(false)
+
+    /** Newest history batch produced by the background scan that the EDT hasn't applied yet. */
+    private val pendingHistory = AtomicReference<HistoryChartPanel.PreparedHistory?>(null)
+    private var historyScanning = false
+    private var historyScanStarted = false
+    private val historyStatusLabel = JBLabel(" ").apply { foreground = UIUtil.getContextHelpForeground() }
+    private val historyRangeLabel = JBLabel(" ").apply { foreground = UIUtil.getContextHelpForeground() }
+
+    private companion object {
+        const val CARD_EMPTY = "empty"
+        const val CARD_LOADING = "loading"
+        const val CARD_ERROR = "error"
+        const val CARD_DATA = "data"
+        const val CARD_MAIN_OVERVIEW = "overview"
+        const val CARD_MAIN_HISTORY = "history"
+        const val PREF = "codescape."
     }
 
     init {
-        border = JBUI.Borders.empty(4)
+        loadPreferences()
+        buildStatePanels()
 
-        val toolbar = JPanel(FlowLayout(FlowLayout.LEFT, 6, 2)).apply {
-            add(JLabel("Group by:"))
-            add(groupByBox)
-            add(JLabel("  Metric:"))
-            add(metricBox)
-            add(Box.createHorizontalStrut(8))
-            add(JLabel("Include:"))
-            add(includeTests)
-            add(includeGenerated)
-            add(includeResources)
-            add(includeOther)
-        }
-
-        val header = JPanel(BorderLayout())
-        header.add(toolbar, BorderLayout.NORTH)
-        header.add(breadcrumbRow, BorderLayout.SOUTH)
-
-        val barPanel = JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.emptyTop(4)
-            add(stackedBar, BorderLayout.CENTER)
-            preferredSize = Dimension(400, 24)
-        }
-
-        configureTable()
-        configureTotalsTable()
-
-        val tableBlock = JPanel(BorderLayout()).apply {
-            add(JBScrollPane(table), BorderLayout.CENTER)
-            add(totalsTable, BorderLayout.SOUTH)
-        }
-
-        val centerTop = JPanel(BorderLayout()).apply {
-            add(barPanel, BorderLayout.NORTH)
+        // Overview = treemap (with thin share bar) | tree-table.
+        val treemapSide = JPanel(BorderLayout()).apply {
+            add(stackedBar.also { it.border = JBUI.Borders.empty(6, 8, 6, 8) }, BorderLayout.NORTH)
             add(treemap, BorderLayout.CENTER)
         }
-
-        treemapCard.add(createEmptyPanel(), CARD_EMPTY)
-        treemapCard.add(centerTop, CARD_DATA)
-
-        tableCard.add(createEmptyPanel(), CARD_EMPTY)
-        tableCard.add(tableBlock, CARD_DATA)
-
-        val split = OnePixelSplitter(false, 0.6f).apply {
-            firstComponent = treemapCard
-            secondComponent = tableCard
+        val split = OnePixelSplitter(false, 0.58f).apply {
+            firstComponent = treemapSide
+            secondComponent = statsTable
         }
+        overviewHost.add(emptyPanel, CARD_EMPTY)
+        overviewHost.add(loadingPanel, CARD_LOADING)
+        overviewHost.add(errorPanel, CARD_ERROR)
+        overviewHost.add(split, CARD_DATA)
 
-        val historyToolbar = JPanel(FlowLayout(FlowLayout.LEFT, 6, 2)).apply {
-            add(historyStatusLabel)
-            add(historyProgressBar)
-            add(historyStopButton)
-            add(Box.createHorizontalStrut(8))
-            add(JLabel("X axis:"))
-            add(historyScaleBox)
+        val historyHeader = JPanel(BorderLayout()).apply {
+            border = JBUI.Borders.empty(4, 8)
+            add(historyStatusLabel, BorderLayout.WEST)
+            add(historyRangeLabel, BorderLayout.EAST)
         }
         val historyPanel = JPanel(BorderLayout()).apply {
-            add(historyToolbar, BorderLayout.NORTH)
+            add(historyHeader, BorderLayout.NORTH)
             add(historyChart, BorderLayout.CENTER)
         }
-
-        mainViewHost.add(split, CARD_MAIN_DATA)
+        mainViewHost.add(overviewHost, CARD_MAIN_OVERVIEW)
         mainViewHost.add(historyPanel, CARD_MAIN_HISTORY)
 
-        add(header, BorderLayout.NORTH)
+        buildToolbars()
+        val topRow = JPanel(BorderLayout()).apply {
+            add(leftToolbar.component, BorderLayout.CENTER)
+            add(rightToolbar.component, BorderLayout.EAST)
+        }
+        val north = JPanel(BorderLayout()).apply {
+            border = JBUI.Borders.customLineBottom(JBColor.border())
+            add(topRow, BorderLayout.NORTH)
+            add(secondRow, BorderLayout.SOUTH)
+        }
+        add(north, BorderLayout.NORTH)
         add(mainViewHost, BorderLayout.CENTER)
 
-        groupByBox.addActionListener { refreshViews() }
-        metricBox.addActionListener { refreshViews() }
-        includeTests.addActionListener { refreshViews() }
-        includeGenerated.addActionListener { refreshViews() }
-        includeResources.addActionListener { refreshViews() }
-        includeOther.addActionListener { refreshViews() }
-        historyStopButton.addActionListener { historyStopRequested.set(true) }
-        historyScaleBox.addActionListener {
-            (historyScaleBox.selectedItem as? HistoryXScale)?.let { historyChart.setXScale(it) }
+        configureSearchField()
+        wireInteractions()
+        showOverviewCard(CARD_EMPTY)
+        refreshViews()
+    }
+
+    // ================================================================== construction
+
+    private fun buildStatePanels() {
+        emptyPanel.emptyText.apply {
+            text = CodeScapeBundle.message("empty.title")
+            appendLine(CodeScapeBundle.message("empty.subtitle"), SimpleTextAttributes.GRAYED_ATTRIBUTES, null)
+            appendLine(
+                CodeScapeBundle.message("empty.action"), SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES,
+            ) { runScan() }
         }
+        loadingPanel.emptyText.apply {
+            text = ""
+            appendLine(
+                AnimatedIcon.Default.INSTANCE,
+                CodeScapeBundle.message("scan.running"),
+                SimpleTextAttributes.GRAYED_ATTRIBUTES,
+                null
+            )
+        }
+    }
 
-        showCard(treemapCard, CARD_EMPTY)
-        showCard(tableCard, CARD_EMPTY)
-        showCard(mainViewHost, CARD_MAIN_DATA)
+    private fun showError(message: String) {
+        errorPanel.emptyText.apply {
+            clear()
+            appendLine(
+                AllIcons.General.Error,
+                CodeScapeBundle.message("scan.failed", message),
+                SimpleTextAttributes.REGULAR_ATTRIBUTES,
+                null
+            )
+            appendLine(CodeScapeBundle.message("scan.retry"), SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES) { runScan() }
+        }
+        showOverviewCard(CARD_ERROR)
+    }
 
+    private fun configureSearchField() {
+        searchField.textEditor.emptyText.text = CodeScapeBundle.message("toolbar.search.empty")
+        searchField.preferredSize = Dimension(JBUI.scale(200), searchField.preferredSize.height)
+        searchField.addDocumentListener(object : com.intellij.ui.DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                searchDebounce.restart()
+            }
+        })
+    }
+
+    private fun applySearch() {
+        val q = searchField.text.trim()
+        if (q == query) return
+        query = q
+        treemap.setHighlightQuery(q)
+        if (scanResult != null) pushTable()
+    }
+
+    private fun wireInteractions() {
         treemap.setOnDrillChanged { applyDrill(it) }
+        treemap.setOnSelect { g -> statsTable.selectPath(treemap.drillPathKeys().flatten() + g.key) }
+        treemap.setOnContextMenu { g, e ->
+            showContextMenu(treemap.drillPathKeys().flatten() + g.key, treemap, e.x, e.y)
+        }
+        statsTable.setOnSelect { path ->
+            val parent = treemap.drillPathKeys().flatten()
+            treemap.setSelectedKey(if (path != null && path.dropLast(1) == parent) path.last() else null)
+        }
+        statsTable.setOnActivate { path -> if (findGroup(path)?.children?.isNotEmpty() == true) drillTreemapTo(path) }
+        statsTable.setOnContextMenu { path, comp, x, y -> showContextMenu(path, comp, x, y) }
         historyChart.setOnDrillChanged {
             updateBreadcrumbs()
-            selectInProjectView()
+            selectInProjectView(historyChart.drillPathKeys().flatten())
         }
-        historyChart.setOnOpenCommit { commit ->
-            GitCommitNavigator.openCommit(project, commit.repoRoot, commit.sha)
+        historyChart.setOnOpenCommit { commit -> GitCommitNavigator.openCommit(project, commit.repoRoot, commit.sha) }
+        historyChart.setXScale(xScale)
+    }
+
+    // ================================================================== toolbar
+
+    private fun buildToolbars() {
+        val left = DefaultActionGroup().apply {
+            add(ViewToggle(View.OVERVIEW, CodeScapeBundle.message("view.overview")))
+            add(ViewToggle(View.HISTORY, CodeScapeBundle.message("view.history")))
+            add(Separator.create())
+            add(GroupByAction())
+            add(MetricAction())
+            add(FilterAction())
+            add(XScaleToggle())
+            add(StopHistoryAction())
         }
-    }
-
-    private fun createEmptyPanel(): JPanel {
-        return JPanel(GridBagLayout()).apply {
-            val gbc = GridBagConstraints().apply {
-                gridx = 0
-                gridy = GridBagConstraints.RELATIVE
-                anchor = GridBagConstraints.CENTER
-                insets = JBUI.insets(5, 0)
-            }
-            val titleLabel = JBLabel("No stats yet").apply {
-                font = font.deriveFont(Font.BOLD, 16f)
-            }
-            val subLabel = JBLabel("Scan your project to see code statistics").apply {
-                foreground = JBColor.GRAY
-            }
-            val scanBtn = JButton("Scan Project").apply {
-                font = font.deriveFont(Font.PLAIN, font.size2D + 1f)
-                addActionListener { runScan() }
-            }
-            add(titleLabel, gbc)
-            add(subLabel, gbc)
-            add(Box.createVerticalStrut(4), gbc)
-            add(scanBtn, gbc)
+        val right = DefaultActionGroup().apply {
+            add(ColumnsGroup())
+            add(CoverageAction())
+            add(RefreshAction())
         }
+        val manager = ActionManager.getInstance()
+        leftToolbar = manager.createActionToolbar("CodeScape.Left", left, true).apply {
+            targetComponent = this@ProjectStatsPanel
+        }
+        rightToolbar = manager.createActionToolbar("CodeScape.Right", right, true).apply {
+            targetComponent = this@ProjectStatsPanel
+        }
+        leftToolbar.component.border = JBUI.Borders.empty()
+        rightToolbar.component.border = JBUI.Borders.empty()
     }
 
-    private fun showCard(panel: JPanel, card: String) {
-        (panel.layout as CardLayout).show(panel, card)
+    private fun updateToolbars() {
+        leftToolbar.updateActionsAsync()
+        rightToolbar.updateActionsAsync()
     }
 
-    private fun configureTable() {
-        table.autoCreateRowSorter = false
-        val sorter = TableRowSorter(tableModel)
-        table.rowSorter = sorter
-        sorter.sortKeys = listOf(RowSorter.SortKey(COL_LOC, SortOrder.DESCENDING))
-        val renderer = statsCellRenderer(boldFont = null)
-        table.setDefaultRenderer(Number::class.java, renderer)
-        table.setDefaultRenderer(Any::class.java, renderer)
-    }
+    private fun radio(text: String, selected: () -> Boolean, set: () -> Unit): AnAction =
+        object : ToggleAction(text), DumbAware {
+            override fun isSelected(e: AnActionEvent) = selected()
+            override fun setSelected(e: AnActionEvent, state: Boolean) {
+                if (state) set()
+            }
 
-    private fun configureTotalsTable() {
-        totalsTable.tableHeader = null
-        totalsTable.setShowGrid(false)
-        totalsTable.intercellSpacing = Dimension(0, 0)
-        totalsTable.isFocusable = false
-        totalsTable.rowSelectionAllowed = false
-        totalsTable.columnModel = table.columnModel
-        totalsTable.rowHeight = table.rowHeight + 2
-        totalsTable.border = BorderFactory.createMatteBorder(2, 0, 0, 0, JBColor.border())
-        val renderer = statsCellRenderer(boldFont = totalsTable.font.deriveFont(Font.BOLD))
-        totalsTable.setDefaultRenderer(Number::class.java, renderer)
-        totalsTable.setDefaultRenderer(Any::class.java, renderer)
-    }
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
+        }
 
-    /** Shared renderer used by both the data table and the bold totals row. */
-    private fun statsCellRenderer(boldFont: Font?): DefaultTableCellRenderer =
-        object : DefaultTableCellRenderer() {
-            override fun getTableCellRendererComponent(
-                table: JTable, value: Any?, isSelected: Boolean, hasFocus: Boolean, row: Int, column: Int,
-            ): Component {
-                val selected = boldFont == null && isSelected
-                val focused = boldFont == null && hasFocus
-                val c = super.getTableCellRendererComponent(table, value, selected, focused, row, column)
-                if (boldFont != null) font = boldFont
-                horizontalAlignment = if (column == 0) LEFT else RIGHT
-                text = formatStatsCell(table.convertColumnIndexToModel(column), value)
-                return c
+    private inner class ViewToggle(private val target: View, text: String) : ToggleAction(text), DumbAware,
+        CustomComponentAction {
+        // Render as a text button (selected = highlighted) instead of an icon button.
+        override fun createCustomComponent(presentation: Presentation, place: String): JComponent =
+            ActionButtonWithText(this, presentation, place, ActionToolbar.DEFAULT_MINIMUM_BUTTON_SIZE)
+
+        override fun isSelected(e: AnActionEvent) = view == target
+        override fun setSelected(e: AnActionEvent, state: Boolean) {
+            if (state && view != target) {
+                view = target
+                refreshViews()
+                updateToolbars()
             }
         }
 
-    private fun formatStatsCell(modelColumn: Int, value: Any?): String = when (modelColumn) {
-        COL_FILES, COL_LOC, COL_NON_BLANK, COL_CODE_LOC, COL_COMPLEXITY, COL_COMMITS, COL_CHILDREN ->
-            compactCount((value as? Number)?.toLong() ?: 0L)
-
-        COL_SIZE -> humanBytes((value as? Number)?.toLong() ?: 0L)
-        COL_PERCENT -> String.format(Locale.US, "%.1f%%", (value as? Number)?.toDouble() ?: 0.0)
-        else -> value?.toString().orEmpty()
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
     }
+
+    private abstract inner class Dropdown : ComboBoxAction(), DumbAware {
+        init {
+            isSmallVariant = true
+        }
+
+        abstract fun label(): String
+        open fun visible(): Boolean = view == View.OVERVIEW
+        override fun update(e: AnActionEvent) {
+            e.presentation.text = label()
+            e.presentation.isVisible = visible()
+        }
+
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+    }
+
+    private inner class GroupByAction : Dropdown() {
+        override fun label() = "${CodeScapeBundle.message("toolbar.group.by")}: ${groupBy.display}"
+        override fun createPopupActionGroup(button: JComponent, dataContext: DataContext): DefaultActionGroup =
+            DefaultActionGroup(
+                GroupBy.entries.filter { it != GroupBy.HISTORY }.map { g ->
+                    radio(g.display, { groupBy == g }) { groupBy = g; onControlsChanged() }
+                },
+            )
+    }
+
+    private inner class MetricAction : Dropdown() {
+        override fun label() = "${CodeScapeBundle.message("toolbar.metric")}: ${metric.display}"
+        override fun createPopupActionGroup(button: JComponent, dataContext: DataContext): DefaultActionGroup =
+            DefaultActionGroup(
+                availableMetrics().map { m -> radio(m.display, { metric == m }) { metric = m; onControlsChanged() } },
+            )
+    }
+
+    private inner class FilterAction : Dropdown() {
+        override fun label(): String {
+            val n = activeFilterCount()
+            return if (n == 0) CodeScapeBundle.message("toolbar.filter") else CodeScapeBundle.message(
+                "toolbar.filter.active",
+                n
+            )
+        }
+
+        override fun createPopupActionGroup(button: JComponent, dataContext: DataContext): DefaultActionGroup =
+            DefaultActionGroup(
+                check(CodeScapeBundle.message("filter.tests"), { includeTests }) { includeTests = it },
+                check(CodeScapeBundle.message("filter.generated"), { includeGenerated }) { includeGenerated = it },
+                check(CodeScapeBundle.message("filter.resources"), { includeResources }) { includeResources = it },
+                check(CodeScapeBundle.message("filter.other"), { includeOther }) { includeOther = it },
+            )
+
+        private fun check(text: String, get: () -> Boolean, set: (Boolean) -> Unit): AnAction =
+            object : ToggleAction(text), DumbAware {
+                override fun isSelected(e: AnActionEvent) = get()
+                override fun setSelected(e: AnActionEvent, state: Boolean) {
+                    set(state); onControlsChanged()
+                }
+
+                override fun getActionUpdateThread() = ActionUpdateThread.EDT
+            }
+    }
+
+    private inner class XScaleToggle : ToggleAction(
+        CodeScapeBundle.message("history.xscale.time"), null, AllIcons.Actions.ShowAsTree,
+    ), DumbAware {
+        override fun isSelected(e: AnActionEvent) = xScale == HistoryXScale.TIME
+        override fun setSelected(e: AnActionEvent, state: Boolean) {
+            xScale = if (state) HistoryXScale.TIME else HistoryXScale.INDEX
+            historyChart.setXScale(xScale)
+            savePreferences()
+        }
+
+        override fun update(e: AnActionEvent) {
+            super.update(e)
+            e.presentation.isVisible = view == View.HISTORY
+        }
+
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+    }
+
+    private inner class StopHistoryAction : DumbAwareAction(
+        CodeScapeBundle.message("history.stop"), null, AllIcons.Actions.Suspend,
+    ) {
+        override fun actionPerformed(e: AnActionEvent) = historyStopRequested.set(true)
+        override fun update(e: AnActionEvent) {
+            e.presentation.isVisible = view == View.HISTORY && historyScanning
+        }
+
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+    }
+
+    private inner class ColumnsGroup : DefaultActionGroup(
+        CodeScapeBundle.message("toolbar.columns"), true,
+    ), DumbAware {
+        init {
+            templatePresentation.icon = AllIcons.Actions.Show
+            for (extra in ExtraColumn.entries) {
+                add(object : ToggleAction(CodeScapeBundle.message(extra.titleKey)), DumbAware {
+                    override fun isSelected(e: AnActionEvent) = extra in extras
+                    override fun setSelected(e: AnActionEvent, state: Boolean) {
+                        extras = if (state) extras + extra else extras - extra
+                        savePreferences()
+                        if (scanResult != null) pushTable()
+                    }
+
+                    override fun getActionUpdateThread() = ActionUpdateThread.EDT
+                })
+            }
+        }
+
+        override fun update(e: AnActionEvent) {
+            e.presentation.isVisible = view == View.OVERVIEW
+        }
+
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+    }
+
+    private inner class CoverageAction : DumbAwareAction(
+        CodeScapeBundle.message("toolbar.coverage"), null, AllIcons.General.Settings,
+    ) {
+        override fun actionPerformed(e: AnActionEvent) = showCoverageReportsDialog()
+        override fun update(e: AnActionEvent) {
+            e.presentation.isVisible = view == View.OVERVIEW
+        }
+
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+    }
+
+    private inner class RefreshAction : DumbAwareAction(
+        CodeScapeBundle.message("toolbar.refresh"), null, AllIcons.Actions.Refresh,
+    ) {
+        override fun actionPerformed(e: AnActionEvent) = runScan()
+        override fun update(e: AnActionEvent) {
+            e.presentation.icon = if (isScanning) AnimatedIcon.Default.INSTANCE else AllIcons.Actions.Refresh
+            e.presentation.isEnabled = !isScanning
+            e.presentation.text =
+                if (isScanning) CodeScapeBundle.message("toolbar.refresh.scanning") else CodeScapeBundle.message("toolbar.refresh")
+        }
+
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+    }
+
+    private fun activeFilterCount(): Int =
+        listOf(!includeTests, includeGenerated, !includeResources, !includeOther).count { it }
+
+    private fun availableMetrics(): List<Metric> {
+        val hasCoverage = scanResult?.coverageSource != null
+        return Metric.entries.filter { hasCoverage || (it != Metric.COVERED_LOC && it != Metric.UNCOVERED_LOC) }
+    }
+
+    private fun onControlsChanged() {
+        savePreferences()
+        refreshViews()
+        updateToolbars()
+    }
+
+    // ================================================================== preferences
+
+    private fun loadPreferences() {
+        val p = PropertiesComponent.getInstance(project)
+        groupBy = p.getValue(PREF + "groupBy")?.let { v -> GroupBy.entries.firstOrNull { it.name == v } }
+            ?.takeIf { it != GroupBy.HISTORY } ?: GroupBy.DIRECTORY
+        metric = p.getValue(PREF + "metric")?.let { v -> Metric.entries.firstOrNull { it.name == v } } ?: Metric.LOC
+        includeTests = p.getBoolean(PREF + "tests", true)
+        includeGenerated = p.getBoolean(PREF + "generated", false)
+        includeResources = p.getBoolean(PREF + "resources", true)
+        includeOther = p.getBoolean(PREF + "other", true)
+        p.getValue(PREF + "columns")?.let { saved ->
+            extras = saved.split(',').mapNotNull { id -> ExtraColumn.entries.firstOrNull { it.id == id } }.toSet()
+        }
+        xScale = p.getValue(PREF + "xscale")?.let { v -> HistoryXScale.entries.firstOrNull { it.name == v } }
+            ?: HistoryXScale.INDEX
+    }
+
+    private fun savePreferences() {
+        val p = PropertiesComponent.getInstance(project)
+        p.setValue(PREF + "groupBy", groupBy.name)
+        p.setValue(PREF + "metric", metric.name)
+        p.setValue(PREF + "tests", includeTests, true)
+        p.setValue(PREF + "generated", includeGenerated, false)
+        p.setValue(PREF + "resources", includeResources, true)
+        p.setValue(PREF + "other", includeOther, true)
+        p.setValue(PREF + "columns", extras.joinToString(",") { it.id })
+        p.setValue(PREF + "xscale", xScale.name)
+    }
+
+    // ================================================================== scanning
 
     fun runScan() {
         // Never run two scans at once (each one spawns git and parses every file). A request that
@@ -295,6 +505,9 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
             return
         }
         isScanning = true
+        scanError = null
+        if (scanResult == null) showOverviewCard(CARD_LOADING)
+        updateToolbars()
         object : Task.Backgroundable(project, "Computing project statistics", true) {
             private var result: ScanResult? = null
 
@@ -305,15 +518,25 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
             }
 
             // onSuccess/onFinished run on the EDT and are skipped/handled correctly on project
-            // disposal, unlike a bare invokeLater from run(). Failures are logged by the default
-            // onThrowable.
+            // disposal, unlike a bare invokeLater from run().
             override fun onSuccess() {
                 scanResult = result ?: return
                 refreshViews()
             }
 
+            override fun onThrowable(error: Throwable) {
+                super.onThrowable(error) // keep the default logging
+                scanError = error.message ?: error.javaClass.simpleName
+                if (scanResult == null) showError(scanError!!)
+            }
+
+            override fun onCancel() {
+                if (scanResult == null) showOverviewCard(CARD_EMPTY)
+            }
+
             override fun onFinished() {
                 isScanning = false
+                updateToolbars()
                 if (rescanRequested) {
                     rescanRequested = false
                     if (!project.isDisposed) runScan()
@@ -322,50 +545,45 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         }.queue()
     }
 
+    // ================================================================== rendering
+
+    private fun showCard(panel: JPanel, card: String) = (panel.layout as CardLayout).show(panel, card)
+    private fun showOverviewCard(card: String) = showCard(overviewHost, card)
+
     private fun refreshViews() {
-        val groupByEarly = groupByBox.selectedItem as? GroupBy
-        val isHistory = groupByEarly == GroupBy.HISTORY
-        metricBox.isEnabled = !isHistory
-        includeTests.isEnabled = !isHistory
-        includeGenerated.isEnabled = !isHistory
-        includeResources.isEnabled = !isHistory
-        includeOther.isEnabled = !isHistory
+        val isHistory = view == View.HISTORY
+        searchField.isVisible = !isHistory
         if (isHistory) {
             showCard(mainViewHost, CARD_MAIN_HISTORY)
             updateBreadcrumbs()
             if (!historyScanStarted) runHistoryScan()
             return
         }
-        showCard(mainViewHost, CARD_MAIN_DATA)
-        val result = scanResult ?: run {
+        showCard(mainViewHost, CARD_MAIN_OVERVIEW)
+        val result = scanResult
+        if (result == null) {
             rootGroups = emptyList()
-            currentColorFn = { JBColor.GRAY }
             treemap.setSingleClickDrill(false)
             treemap.setData(emptyList(), Metric.LOC, currentColorFn)
-            stackedBar.setData(emptyList(), Metric.LOC, { JBColor.GRAY })
-            tableModel.update(emptyList(), Metric.LOC)
-            totalsModel.clear()
-            showCard(treemapCard, CARD_EMPTY)
-            showCard(tableCard, CARD_EMPTY)
+            stackedBar.setData(emptyList(), Metric.LOC, currentColorFn)
+            statsTable.update(emptyList(), Metric.LOC, currentColorFn, extras, query)
+            statsTable.setTotals("", null)
+            if (!isScanning) scanError?.let { showError(it) } ?: showOverviewCard(CARD_EMPTY)
             updateBreadcrumbs()
             lastScanResult = null
             lastGroupBy = null
             lastMetric = null
             return
         }
-        val groupBy = groupByBox.selectedItem as GroupBy
-        val metric = metricBox.selectedItem as Metric
+        if (metric !in availableMetrics()) metric = Metric.LOC
+
         val groups = StatsAggregator.aggregate(
-            result,
-            groupBy,
-            includeTests.isSelected,
-            includeGenerated.isSelected,
-            includeResources.isSelected,
-            includeOther.isSelected,
+            result, groupBy, includeTests, includeGenerated, includeResources, includeOther,
         )
-        currentColorFn = when (groupBy) {
-            GroupBy.CATEGORY -> { g -> categoryColor(g.key) }
-            else -> { g -> hashColor(g.key) }
+        currentColorFn = if (metric == Metric.COVERED_LOC || metric == Metric.UNCOVERED_LOC) {
+            { g -> Palette.coverage(g.coverageFraction()) }
+        } else {
+            { g -> hashColor(g.key) }
         }
         rootGroups = groups
         val scanChanged = result !== lastScanResult
@@ -375,78 +593,138 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         val animate = preservePath && metricChanged
         treemap.setSingleClickDrill(groupBy == GroupBy.DIRECTORY)
         treemap.setData(groups, metric, currentColorFn, preservePath, animate)
-        showCard(treemapCard, CARD_DATA)
-        showCard(tableCard, CARD_DATA)
+        showOverviewCard(CARD_DATA)
+        pushTable()
         applyDrill(treemap.currentDrilledGroup(), animate)
         lastScanResult = result
         lastGroupBy = groupBy
         lastMetric = metric
     }
 
-    private fun applyDrill(drilled: StatGroup?, animateBar: Boolean = false) {
-        val result = scanResult ?: return
-        val metric = metricBox.selectedItem as Metric
-        val shown = drilled?.children ?: rootGroups
-        stackedBar.setData(shown, metric, currentColorFn, animateBar)
-        tableModel.update(shown, metric)
-        // fireTableDataChanged() preserves the column model but doesn't repaint
-        // the header — repaint explicitly so column 8 ("% of <Metric>") stays current.
-        table.tableHeader?.repaint()
-
-        val scope = drilled ?: result.asStatGroup("Total")
-        totalsModel.update(drilled?.key ?: "Total", scope)
-        updateBreadcrumbs()
-        selectInProjectView()
+    private fun pushTable() {
+        statsTable.update(rootGroups, metric, currentColorFn, extras, query, treemap.drillPathKeys().flatten())
     }
 
-    private fun selectInProjectView() {
-        val groupBy = groupByBox.selectedItem as? GroupBy
-        val segments = when (groupBy) {
-            GroupBy.DIRECTORY -> treemap.drillPathKeys().flatten()
-            GroupBy.HISTORY -> historyChart.drillPathKeys().flatten()
-            else -> return
+    private fun applyDrill(drilled: StatGroup?, animateBar: Boolean = false) {
+        val result = scanResult ?: return
+        val shown = drilled?.children ?: rootGroups
+        stackedBar.setData(shown, metric, currentColorFn, animateBar)
+        statsTable.setTotals(drilled?.key ?: "Total", drilled ?: result.asStatGroup("Total"))
+        val flat = treemap.drillPathKeys().flatten()
+        statsTable.selectPath(flat.takeIf { it.isNotEmpty() })
+        treemap.setSelectedKey(null)
+        updateBreadcrumbs()
+        selectInProjectView(flat.takeIf { groupBy == GroupBy.DIRECTORY } ?: emptyList())
+    }
+
+    private fun findGroup(path: List<String>): StatGroup? {
+        var level = rootGroups
+        var found: StatGroup? = null
+        for (key in path) {
+            found = level.firstOrNull { it.key == key } ?: return null
+            level = found.children
         }
+        return found
+    }
+
+    /** Drills the treemap to [path], replaying each step (steps already covered by an auto-collapsed chain are skipped). */
+    private fun drillTreemapTo(path: List<String>) {
+        treemap.popToDepth(0)
+        for ((i, key) in path.withIndex()) {
+            val flat = treemap.drillPathKeys().flatten()
+            if (flat.size > i && flat[i] == key) continue
+            if (!treemap.drillIntoKey(key)) break
+        }
+    }
+
+    private fun selectInProjectView(segments: List<String>) {
+        if (segments.isEmpty()) return
         val base = project.guessProjectDir() ?: return
         var target: VirtualFile? = base
-        for (segment in segments) {
-            target = target?.findChild(segment)
-        }
+        for (segment in segments) target = target?.findChild(segment)
         val resolved = target?.takeIf { it.isValid } ?: return
         ProjectView.getInstance(project).select(null, resolved, false)
     }
 
-    private fun updateBreadcrumbs() {
-        breadcrumbRow.isVisible = false
-        val groupBy = groupByBox.selectedItem as? GroupBy
+    private fun showContextMenu(path: List<String>, comp: Component, x: Int, y: Int) {
+        val group = findGroup(path)
         val isDir = groupBy == GroupBy.DIRECTORY
-        val isHistory = groupBy == GroupBy.HISTORY
-        if (!isDir && !isHistory) return
-        breadcrumbRow.isVisible = true
+        val actions = DefaultActionGroup()
+        actions.add(object :
+            DumbAwareAction(CodeScapeBundle.message("menu.open"), null, AllIcons.General.ProjectStructure) {
+            override fun actionPerformed(e: AnActionEvent) = selectInProjectView(path)
+            override fun update(e: AnActionEvent) {
+                e.presentation.isEnabled = isDir
+            }
+
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
+        })
+        actions.add(object : DumbAwareAction(CodeScapeBundle.message("menu.copy.path"), null, AllIcons.Actions.Copy) {
+            override fun actionPerformed(e: AnActionEvent) {
+                CopyPasteManager.getInstance().setContents(StringSelection(path.joinToString("/")))
+            }
+
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
+        })
+        actions.add(Separator.create())
+        actions.add(object : DumbAwareAction(CodeScapeBundle.message("menu.drill")) {
+            override fun actionPerformed(e: AnActionEvent) = drillTreemapTo(path)
+            override fun update(e: AnActionEvent) {
+                e.presentation.isEnabled = group?.children?.isNotEmpty() == true
+            }
+
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
+        })
+        actions.add(object : DumbAwareAction(CodeScapeBundle.message("menu.up")) {
+            override fun actionPerformed(e: AnActionEvent) {
+                treemap.popDrill()
+            }
+
+            override fun update(e: AnActionEvent) {
+                e.presentation.isEnabled = treemap.drillDepth() > 0
+            }
+
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
+        })
+        ActionManager.getInstance().createActionPopupMenu("CodeScape.Context", actions).component.show(comp, x, y)
+    }
+
+    private fun updateBreadcrumbs() {
+        val isDir = view == View.OVERVIEW && groupBy == GroupBy.DIRECTORY && scanResult != null
+        val isHistory = view == View.HISTORY
+        breadcrumbRow.isVisible = isDir || isHistory
+        secondRow.isVisible = breadcrumbRow.isVisible || searchField.isVisible
+        if (!breadcrumbRow.isVisible) return
 
         crumbTargets.clear()
         val depth = if (isHistory) historyChart.drillDepth() else treemap.drillDepth()
         val crumbs = ArrayList<Crumb>(depth + 1)
-
-        // Root crumb
-        val root = object : Crumb {
-            override fun getText() = "<project>"
-            override fun getIcon() = null
-        }
-        crumbTargets[root] = 0
-        crumbs.add(root)
-
-        // Drill step crumbs
-        for (i in 0 until depth) {
-            val display = if (isHistory) historyChart.drillStepDisplay(i) else treemap.drillStepDisplay(i)
-            val crumb = object : Crumb {
-                override fun getText() = display
+        fun crumb(text: String, target: Int) {
+            val c = object : Crumb {
+                override fun getText() = text
                 override fun getIcon() = null
             }
-            crumbTargets[crumb] = i + 1
-            crumbs.add(crumb)
+            crumbTargets[c] = target
+            crumbs.add(c)
         }
-
+        crumb("<project>", 0)
+        for (i in 0 until depth) {
+            crumb(if (isHistory) historyChart.drillStepDisplay(i) else treemap.drillStepDisplay(i), i + 1)
+        }
         breadcrumbs.setCrumbs(crumbs)
+    }
+
+    // ================================================================== history
+
+    private fun setHistoryStatus(text: String, busy: Boolean) {
+        historyStatusLabel.text = text
+        historyStatusLabel.icon = if (busy) AnimatedIcon.Default.INSTANCE else null
+        val commits = historyData.commits
+        historyRangeLabel.text = if (commits.isEmpty()) " " else {
+            val fmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")
+            fun d(sec: Long) = java.time.Instant.ofEpochSecond(sec).atZone(java.time.ZoneId.systemDefault()).format(fmt)
+            CodeScapeBundle.message("history.range", d(commits.first().epochSeconds), d(commits.last().epochSeconds))
+        }
     }
 
     private fun runHistoryScan() {
@@ -454,9 +732,8 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         historyScanStarted = true
         historyScanning = true
         historyStopRequested.set(false)
-        historyStopButton.isEnabled = true
-        historyProgressBar.isVisible = true
-        historyStatusLabel.text = "Scanning commit history…"
+        setHistoryStatus(CodeScapeBundle.message("history.scanning"), true)
+        updateToolbars()
         object : Task.Backgroundable(project, "Scanning git history for size over time", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
@@ -468,7 +745,12 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
                     if (pendingHistory.getAndSet(prepared) == null) {
                         ApplicationManager.getApplication().invokeLater {
                             if (applyPendingHistory()) {
-                                historyStatusLabel.text = "Scanned ${historyData.commits.size} commits…"
+                                setHistoryStatus(
+                                    CodeScapeBundle.message(
+                                        "history.scanned",
+                                        historyData.commits.size
+                                    ) + "…", true
+                                )
                             }
                         }
                     }
@@ -477,18 +759,21 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
 
             override fun onSuccess() {
                 applyPendingHistory()
-                finishHistoryScan("Scanned ${historyData.commits.size} commits")
+                finishHistoryScan(
+                    if (historyData.commits.isEmpty()) CodeScapeBundle.message("history.no.git")
+                    else CodeScapeBundle.message("history.scanned", historyData.commits.size),
+                )
             }
 
             override fun onCancel() {
                 applyPendingHistory()
-                finishHistoryScan("Stopped after ${historyData.commits.size} commits")
+                finishHistoryScan(CodeScapeBundle.message("history.stopped", historyData.commits.size))
             }
 
             override fun onThrowable(error: Throwable) {
                 super.onThrowable(error) // keep the default logging
                 applyPendingHistory()
-                finishHistoryScan("History scan failed: ${error.message}")
+                finishHistoryScan(CodeScapeBundle.message("history.failed", error.message ?: ""))
             }
         }.queue()
     }
@@ -504,164 +789,38 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     private fun finishHistoryScan(status: String) {
         historyScanning = false
         historyStopRequested.set(false)
-        historyStopButton.isEnabled = false
-        historyProgressBar.isVisible = false
-        historyStatusLabel.text = status
+        setHistoryStatus(status, false)
+        updateToolbars()
     }
+
+    // ================================================================== coverage dialog
 
     fun showCoverageReportsDialog() {
         val dialog = object : DialogWrapper(project, true) {
             init {
-                title = "Manage Coverage Reports"
+                title = CodeScapeBundle.message("coverage.dialog.title")
                 init()
             }
 
-            override fun createCenterPanel(): JComponent {
-                return CoverageReportPanel(project) { runScan() }
-            }
-
+            override fun createCenterPanel(): JComponent = CoverageReportPanel(project) { runScan() }
             override fun getPreferredFocusedComponent(): JComponent? = null
         }
         dialog.showAndGet()
     }
-
-    private fun categoryColor(key: String): Color = when (key) {
-        SourceCategory.SOURCE.display -> JBColor(Color(0x3F8EDC), Color(0x4A90E2))
-        SourceCategory.TEST.display -> JBColor(Color(0x5CB85C), Color(0x4CAF50))
-        SourceCategory.RESOURCES.display -> JBColor(Color(0xF0AD4E), Color(0xE08E0B))
-        SourceCategory.TEST_RESOURCES.display -> JBColor(Color(0xD9A441), Color(0xB8860B))
-        SourceCategory.GENERATED.display -> JBColor(Color(0xB577C9), Color(0x9C27B0))
-        SourceCategory.OTHER.display -> JBColor(Color(0x999999), Color(0x777777))
-        else -> hashColor(key)
-    }
 }
 
-// Stats-table model column indexes (0..9). Shared by StatsTableModel and TotalsTableModel
-// so renderer/formatter code doesn't duplicate the layout knowledge.
-private const val COL_NAME = 0
-private const val COL_FILES = 1
-private const val COL_LOC = 2
-private const val COL_NON_BLANK = 3
-private const val COL_CODE_LOC = 4
-private const val COL_COMPLEXITY = 5
-private const val COL_COMMITS = 6
-private const val COL_SIZE = 7
-private const val COL_PERCENT = 8
-private const val COL_CHILDREN = 9
-private const val STATS_COLUMN_COUNT = 10
-
-private class StatsTableModel : AbstractTableModel() {
-    private var rows: List<StatGroup> = emptyList()
-    private var total: Long = 0
-    private var metric: Metric = Metric.LOC
-
-    fun update(groups: List<StatGroup>, metric: Metric) {
-        this.rows = groups
-        this.metric = metric
-        this.total = groups.sumOf { it.value(metric) }
-        // fireTableDataChanged — not fireTableStructureChanged — so the shared TableColumnModel
-        // is preserved (structure never changes; always STATS_COLUMN_COUNT columns).
-        fireTableDataChanged()
-    }
-
-    override fun getRowCount(): Int = rows.size
-    override fun getColumnCount(): Int = STATS_COLUMN_COUNT
-    override fun getColumnName(column: Int): String = when (column) {
-        COL_NAME -> "Name"
-        COL_FILES -> "Files"
-        COL_LOC -> "LOC"
-        COL_NON_BLANK -> "Non-blank"
-        COL_CODE_LOC -> "Code LOC"
-        COL_COMPLEXITY -> "Complexity"
-        COL_COMMITS -> "Commits"
-        COL_SIZE -> "Size"
-        COL_PERCENT -> "% of ${metric.display}"
-        COL_CHILDREN -> "Children"
-        else -> ""
-    }
-
-    override fun getColumnClass(columnIndex: Int): Class<*> = when (columnIndex) {
-        COL_FILES, COL_LOC, COL_NON_BLANK, COL_CODE_LOC,
-        COL_COMPLEXITY, COL_COMMITS, COL_SIZE, COL_CHILDREN -> Long::class.javaObjectType
-
-        COL_PERCENT -> Double::class.javaObjectType
-        else -> String::class.java
-    }
-
-    override fun getValueAt(rowIndex: Int, columnIndex: Int): Any {
-        val r = rows[rowIndex]
-        return when (columnIndex) {
-            COL_NAME -> r.key
-            COL_FILES -> r.fileCount
-            COL_LOC -> r.totalLines
-            COL_NON_BLANK -> r.nonBlankLines
-            COL_CODE_LOC -> r.codeLines
-            COL_COMPLEXITY -> r.complexity
-            COL_COMMITS -> r.commitCount
-            COL_SIZE -> r.sizeBytes
-            COL_PERCENT -> if (total > 0) 100.0 * r.value(metric) / total else 0.0
-            COL_CHILDREN -> r.children.size.toLong()
-            else -> ""
-        }
-    }
-}
-
-private class TotalsTableModel : AbstractTableModel() {
-    private var label: String = "Total"
-    private var totals: StatGroup? = null
-
-    fun update(label: String, totals: StatGroup) {
-        this.label = label
-        this.totals = totals
-        fireTableDataChanged()
-    }
-
-    fun clear() {
-        totals = null
-        fireTableDataChanged()
-    }
-
-    override fun getRowCount(): Int = if (totals != null) 1 else 0
-    override fun getColumnCount(): Int = STATS_COLUMN_COUNT
-    override fun getColumnClass(columnIndex: Int): Class<*> = when (columnIndex) {
-        COL_FILES, COL_LOC, COL_NON_BLANK, COL_CODE_LOC,
-        COL_COMPLEXITY, COL_COMMITS, COL_SIZE, COL_CHILDREN -> Long::class.javaObjectType
-
-        COL_PERCENT -> Double::class.javaObjectType
-        else -> String::class.java
-    }
-
-    override fun getValueAt(rowIndex: Int, columnIndex: Int): Any {
-        val t = totals ?: return ""
-        return when (columnIndex) {
-            COL_NAME -> "Σ  $label"
-            COL_FILES -> t.fileCount
-            COL_LOC -> t.totalLines
-            COL_NON_BLANK -> t.nonBlankLines
-            COL_CODE_LOC -> t.codeLines
-            COL_COMPLEXITY -> t.complexity
-            COL_COMMITS -> t.commitCount
-            COL_SIZE -> t.sizeBytes
-            COL_PERCENT -> 100.0
-            else -> ""
-        }
-    }
-}
-
-/** Synthesize a root-level [StatGroup] from a [ScanResult] — used by the totals row at drill-depth 0. */
+/** Synthesize a root-level [StatGroup] from a [ScanResult] — used by the totals footer at drill-depth 0. */
 private fun ScanResult.asStatGroup(label: String): StatGroup =
-    StatGroup(label, totalLines, nonBlankLines, codeLines, complexity, sizeBytes, fileCount, commitCount)
-
-fun compactCount(value: Long): String {
-    val abs = kotlin.math.abs(value.toDouble())
-    if (abs < 1000.0) return value.toString()
-    val units = arrayOf("K", "M", "B", "T")
-    var scaled = abs / 1000.0
-    var unitIndex = 0
-    while (scaled >= 1000.0 && unitIndex < units.lastIndex) {
-        scaled /= 1000.0
-        unitIndex++
-    }
-    val prefix = if (value < 0) "-" else ""
-    return prefix + String.format(Locale.US, "%.1f%s", scaled, units[unitIndex])
-}
+    StatGroup(
+        label,
+        totalLines,
+        nonBlankLines,
+        codeLines,
+        complexity,
+        sizeBytes,
+        fileCount,
+        commitCount,
+        emptyList(),
+        coveredLines,
+        coverableLines
+    )

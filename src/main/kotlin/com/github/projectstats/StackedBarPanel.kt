@@ -1,6 +1,5 @@
 package com.github.projectstats
 
-import com.intellij.ui.JBColor
 import com.intellij.util.ui.JBUI
 import java.awt.Color
 import java.awt.Graphics
@@ -27,8 +26,9 @@ class StackedBarPanel : JPanel() {
     private val animDurationMs = 260
 
     init {
-        preferredSize = JBUI.size(400, 18)
-        minimumSize = JBUI.size(200, 14)
+        isOpaque = false
+        preferredSize = JBUI.size(400, 8)
+        minimumSize = JBUI.size(200, 6)
         toolTipText = ""
     }
 
@@ -97,6 +97,8 @@ class StackedBarPanel : JPanel() {
         } else 1.0
 
         val placed = ArrayList<Pair<Rectangle2D.Double, StatGroup>>()
+        val oldClip = g2.clip
+        g2.clip(java.awt.geom.RoundRectangle2D.Double(0.0, 0.0, w, h, h, h))
         var x = 0.0
         for (grp in data) {
             val targetFrac = grp.value(metric) / total
@@ -110,7 +112,6 @@ class StackedBarPanel : JPanel() {
             x += segW
         }
         rects = placed
-        g2.color = JBColor.border()
-        g2.drawRect(0, 0, width - 1, height - 1)
+        g2.clip = oldClip
     }
 }
