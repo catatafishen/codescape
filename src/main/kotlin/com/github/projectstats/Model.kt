@@ -32,6 +32,8 @@ data class FileStat(
     val coveredLines: Int = 0,
     /** Number of executable/instrumentable lines in the file (covered + uncovered). 0 = no coverage data. */
     val coverableLines: Int = 0,
+    /** True when the VCS ignores this file (e.g. it matches a `.gitignore` rule). */
+    val vcsIgnored: Boolean = false,
 )
 
 /**

@@ -53,6 +53,7 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     private var includeGenerated = false
     private var includeResources = true
     private var includeOther = true
+    private var includeIgnored = true
     private var extras: Set<ExtraColumn> = ExtraColumn.DEFAULT
     private var query = ""
     private var xScale: HistoryXScale = HistoryXScale.INDEX
@@ -358,6 +359,8 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
                 check(CodeScapeBundle.message("filter.generated"), { includeGenerated }) { includeGenerated = it },
                 check(CodeScapeBundle.message("filter.resources"), { includeResources }) { includeResources = it },
                 check(CodeScapeBundle.message("filter.other"), { includeOther }) { includeOther = it },
+                Separator.getInstance(),
+                check(CodeScapeBundle.message("filter.ignored"), { includeIgnored }) { includeIgnored = it },
             )
 
         private fun check(text: String, get: () -> Boolean, set: (Boolean) -> Unit): AnAction =
@@ -452,7 +455,7 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     }
 
     private fun activeFilterCount(): Int =
-        listOf(!includeTests, includeGenerated, !includeResources, !includeOther).count { it }
+        listOf(!includeTests, includeGenerated, !includeResources, !includeOther, !includeIgnored).count { it }
 
     private fun availableMetrics(): List<Metric> {
         val hasCoverage = scanResult?.coverageSource != null
@@ -476,6 +479,7 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         includeGenerated = p.getBoolean(PREF + "generated", false)
         includeResources = p.getBoolean(PREF + "resources", true)
         includeOther = p.getBoolean(PREF + "other", true)
+        includeIgnored = p.getBoolean(PREF + "ignored", true)
         p.getValue(PREF + "columns")?.let { saved ->
             extras = saved.split(',').mapNotNull { id -> ExtraColumn.entries.firstOrNull { it.id == id } }.toSet()
         }
@@ -491,6 +495,7 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         p.setValue(PREF + "generated", includeGenerated, false)
         p.setValue(PREF + "resources", includeResources, true)
         p.setValue(PREF + "other", includeOther, true)
+        p.setValue(PREF + "ignored", includeIgnored, true)
         p.setValue(PREF + "columns", extras.joinToString(",") { it.id })
         p.setValue(PREF + "xscale", xScale.name)
     }
@@ -578,7 +583,7 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         if (metric !in availableMetrics()) metric = Metric.LOC
 
         val groups = StatsAggregator.aggregate(
-            result, groupBy, includeTests, includeGenerated, includeResources, includeOther,
+            result, groupBy, includeTests, includeGenerated, includeResources, includeOther, includeIgnored,
         )
         currentColorFn = if (metric == Metric.COVERED_LOC || metric == Metric.UNCOVERED_LOC) {
             { g -> Palette.coverage(g.coverageFraction()) }

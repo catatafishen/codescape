@@ -12,6 +12,7 @@ import com.intellij.openapi.project.guessProjectDir
 import com.intellij.openapi.roots.GeneratedSourcesFilter
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.roots.ProjectRootManager
+import com.intellij.openapi.vcs.changes.ChangeListManager
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileVisitor
@@ -144,6 +145,7 @@ object ProjectScanner {
         // spinning up a private thread pool for every scan.
         val executor = AppExecutorUtil.createBoundedApplicationPoolExecutor("CodeScape Scanner", parallelism)
         val files = ArrayList<FileStat>(toProcess.size)
+        val changeListManager = ChangeListManager.getInstance(project)
         val progressStep = (toProcess.size / 100).coerceAtLeast(50)
         try {
             val futures = toProcess.map { file ->
@@ -151,8 +153,11 @@ object ProjectScanner {
                     runReadAction {
                         classify(file, project, fileIndex, projectBase)
                     }?.let { base ->
-                        if (commitCounts.isEmpty()) base
-                        else base.copy(commitCount = commitCounts[file.path] ?: 0)
+                        // Flag rather than drop VCS-ignored files, so the UI filter can toggle
+                        // them without a rescan.
+                        val stat = if (changeListManager.isIgnoredFile(file)) base.copy(vcsIgnored = true) else base
+                        if (commitCounts.isEmpty()) stat
+                        else stat.copy(commitCount = commitCounts[file.path] ?: 0)
                     }
                 })
             }
