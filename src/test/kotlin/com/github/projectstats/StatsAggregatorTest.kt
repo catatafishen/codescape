@@ -71,6 +71,24 @@ class StatsAggregatorTest {
     }
 
     @Test
+    fun `ignored files are dropped only when includeIgnored is false`() {
+        val r = scan(
+            file("src.kt"),
+            file("local.kt").copy(vcsIgnored = true),
+            file("notes.txt", category = SourceCategory.OTHER).copy(vcsIgnored = true),
+        )
+        val all = StatsAggregator.aggregate(r, GroupBy.DIRECTORY, true, true, true, true)
+        assertEquals(setOf("src.kt", "local.kt", "notes.txt"), all.map { it.key }.toSet())
+
+        val tracked = StatsAggregator.aggregate(r, GroupBy.DIRECTORY, true, true, true, true, includeIgnored = false)
+        assertEquals(listOf("src.kt"), tracked.map { it.key })
+
+        // The category filters still apply to ignored files when they are included.
+        val noOther = StatsAggregator.aggregate(r, GroupBy.DIRECTORY, true, true, true, false)
+        assertEquals(setOf("src.kt", "local.kt"), noOther.map { it.key }.toSet())
+    }
+
+    @Test
     fun `filters exclude tests resources generated and other respectively`() {
         val r = scan(
             file("src.kt", category = SourceCategory.SOURCE),

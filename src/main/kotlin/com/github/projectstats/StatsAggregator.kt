@@ -9,8 +9,12 @@ object StatsAggregator {
         includeGenerated: Boolean,
         includeResources: Boolean,
         includeOther: Boolean,
+        includeIgnored: Boolean = true,
     ): List<StatGroup> {
-        val filtered = result.files.filter { keep(it, includeTests, includeGenerated, includeResources, includeOther) }
+        val filtered = result.files.filter {
+            (includeIgnored || !it.vcsIgnored) &&
+                keep(it, includeTests, includeGenerated, includeResources, includeOther)
+        }
         return when (groupBy) {
             GroupBy.LANGUAGE -> flatGroup(filtered) { it.language }
             GroupBy.MODULE -> flatGroup(filtered) { it.module }
