@@ -9,7 +9,6 @@ import java.awt.event.MouseEvent
 import java.awt.event.MouseMotionAdapter
 import java.awt.geom.Rectangle2D
 import java.awt.geom.RoundRectangle2D
-import java.util.Locale
 import javax.swing.JPanel
 import kotlin.collections.ArrayDeque
 import kotlin.collections.ArrayList
@@ -32,6 +31,20 @@ import kotlin.collections.set
 import kotlin.collections.sortedByDescending
 import kotlin.collections.sumOf
 import kotlin.collections.toList
+
+/**
+ * What the mouse is over in an overview chart ([TreemapPanel] or [StackedBarPanel]), reported to
+ * the owner so it can show the datapoint in a status strip instead of a delayed tooltip.
+ */
+class ChartHover(
+    val group: StatGroup,
+    val metric: Metric,
+    /** Share of the shown level for [metric], in [0, 1]. */
+    val share: Double,
+    val color: Color,
+    /** What a click would do ("Click to drill in"), or null if nothing. */
+    val hint: String?,
+)
 
 /**
  * Squarified treemap. Supports drill-down for groups with children (directory tree).
@@ -130,22 +143,33 @@ class TreemapPanel : JPanel() {
         return true
     }
 
-    override fun getToolTipText(event: MouseEvent): String? {
-        val hit = hitTest(event.point) ?: return null
+    private var onHover: ((ChartHover?) -> Unit)? = null
+
+    /** Fired whenever the hovered cell changes (null = nothing hovered), so the owner can show a readout. */
+    fun setOnHover(listener: (ChartHover?) -> Unit) {
+        onHover = listener
+    }
+
+    private fun setHoverCell(hit: StatGroup?) {
+        if (hit === hoverCell) return
+        hoverCell = hit
+        repaint()
+        if (hit == null) {
+            onHover?.invoke(null)
+            return
+        }
         val total = currentGroups().sumOf { it.value(metric).toDouble() }.coerceAtLeast(1.0)
-        val pct = 100.0 * hit.value(metric) / total
-        val sb = StringBuilder("<html><b>").append(escape(hit.key)).append("</b><br>")
-        sb.append(format(metric, hit.value(metric))).append(String.format(Locale.US, " &middot; %.1f%%", pct))
-        sb.append("<br>").append("%,d files".format(hit.fileCount))
-        hit.coverageFraction()?.let { sb.append(String.format(Locale.US, "<br>Coverage %.0f%%", it * 100)) }
-        if (hit.children.isNotEmpty()) sb.append("<br><i>Click to drill in</i>")
-        return sb.append("</html>").toString()
+        val hint = when {
+            hit.children.isEmpty() -> null
+            singleClickDrill -> CodeScapeBundle.message("overview.hover.drill")
+            else -> CodeScapeBundle.message("overview.hover.drill.double")
+        }
+        onHover?.invoke(ChartHover(hit, metric, hit.value(metric) / total, colorFor(hit), hint))
     }
 
     init {
         background = JBColor.background()
         preferredSize = JBUI.size(400, 300)
-        toolTipText = ""
         addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
                 val hit = hitTest(e.point) ?: run {
@@ -172,10 +196,7 @@ class TreemapPanel : JPanel() {
         addMouseMotionListener(object : MouseMotionAdapter() {
             override fun mouseMoved(e: MouseEvent) {
                 val hit = hitTest(e.point)
-                if (hit !== hoverCell) {
-                    hoverCell = hit
-                    repaint()
-                }
+                setHoverCell(hit)
                 // Cursor — only update when it actually needs to change to avoid native cursor churn.
                 val newCursor = if (singleClickDrill && hit != null && hit.children.isNotEmpty())
                     Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
@@ -194,10 +215,7 @@ class TreemapPanel : JPanel() {
         })
         addMouseListener(object : MouseAdapter() {
             override fun mouseExited(e: MouseEvent) {
-                if (hoverCell != null) {
-                    hoverCell = null
-                    repaint()
-                }
+                setHoverCell(null)
                 clearHoverPreview()
             }
         })
@@ -231,6 +249,7 @@ class TreemapPanel : JPanel() {
         this.drillStack.clear()
         if (preservedKeys.isNotEmpty()) restoreDrillPath(preservedKeys)
         layoutDirty = true
+        setHoverCell(null)
         clearHoverPreview()
         if (animateFrom != null) startMetricAnimation(animateFrom) else stopAnimation()
         repaint()
@@ -353,6 +372,7 @@ class TreemapPanel : JPanel() {
         // Snapshot the children currently being shown — they'll fade out as they collapse.
         val oldRects = rects.toList()
         while (drillStack.size > keep) drillStack.removeLast()
+        setHoverCell(null)
         animateDrillOut(firstPopped, oldRects)
         onDrillChanged?.invoke(currentDrilledGroup())
     }
@@ -360,6 +380,7 @@ class TreemapPanel : JPanel() {
     fun popDrill(): Boolean {
         if (drillStack.isEmpty()) return false
         val popped = drillStack.removeLast()
+        setHoverCell(null)
         val oldRects = rects.toList()
         animateDrillOut(popped, oldRects)
         onDrillChanged?.invoke(currentDrilledGroup())
@@ -382,6 +403,7 @@ class TreemapPanel : JPanel() {
         val srcRect = hitRect?.let { Rectangle2D.Double(it.x, it.y, it.width, it.height) }
             ?: Rectangle2D.Double(0.0, 0.0, width.toDouble(), height.toDouble())
         drillStack.addLast(DrillStep(chain, srcRect))
+        setHoverCell(null)
         clearHoverPreview()
         animateDrillIn(srcRect, hit, oldRects)
         onDrillChanged?.invoke(current)
@@ -777,7 +799,5 @@ class TreemapPanel : JPanel() {
             false to Rectangle2D.Double(rect.x + rowW, rect.y, rect.width - rowW, rect.height)
         }
     }
-
-    private fun escape(s: String) = s.replace("<", "&lt;").replace(">", "&gt;")
 }
 

@@ -22,6 +22,7 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPanelWithEmptyText
 import com.intellij.ui.components.breadcrumbs.Breadcrumbs
 import com.intellij.ui.components.breadcrumbs.Crumb
+import com.intellij.util.ui.ColorIcon
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import java.awt.*
@@ -62,6 +63,10 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     private val stackedBar = StackedBarPanel()
     private val statsTable = StatsTreeTable()
     private val historyChart = HistoryChartPanel()
+
+    /** Status strip under the treemap: the datapoint under the mouse in the treemap or the share bar. */
+    private val hoverStatus = JBLabel(" ").apply { iconTextGap = JBUI.scale(6) }
+    private val hoverHint = JBLabel(" ").apply { foreground = UIUtil.getContextHelpForeground() }
     private val searchField = SearchTextField(false)
     private val searchDebounce = Timer(180) { applySearch() }.apply { isRepeats = false }
 
@@ -134,7 +139,13 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         val treemapSide = JPanel(BorderLayout()).apply {
             add(stackedBar.also { it.border = JBUI.Borders.empty(6, 8, 6, 8) }, BorderLayout.NORTH)
             add(treemap, BorderLayout.CENTER)
+            add(JPanel(BorderLayout(JBUI.scale(12), 0)).apply {
+                border = JBUI.Borders.empty(4, 8)
+                add(hoverStatus, BorderLayout.CENTER)
+                add(hoverHint, BorderLayout.EAST)
+            }, BorderLayout.SOUTH)
         }
+        showHover(null)
         val split = OnePixelSplitter(false, 0.58f).apply {
             firstComponent = treemapSide
             secondComponent = statsTable
@@ -228,7 +239,35 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         if (scanResult != null) pushTable()
     }
 
+    /** Shows [hover] in the status strip under the treemap (null = nothing hovered). */
+    private fun showHover(hover: ChartHover?) {
+        if (hover == null) {
+            hoverStatus.icon = null
+            hoverStatus.foreground = UIUtil.getContextHelpForeground()
+            hoverStatus.text = CodeScapeBundle.message("overview.hover.idle")
+            hoverHint.text = " "
+            return
+        }
+        val g = hover.group
+        val parts = ArrayList<String>()
+        parts += g.key
+        parts += format(hover.metric, g.value(hover.metric))
+        parts += String.format(Locale.US, "%.1f%%", hover.share * 100)
+        if (hover.metric != Metric.FILE_COUNT) {
+            parts += CodeScapeBundle.message("overview.hover.files", "%,d".format(g.fileCount))
+        }
+        g.coverageFraction()?.let {
+            parts += CodeScapeBundle.message("overview.hover.coverage", String.format(Locale.US, "%.0f", it * 100))
+        }
+        hoverStatus.icon = ColorIcon(10, 10, hover.color, true)
+        hoverStatus.foreground = UIUtil.getLabelForeground()
+        hoverStatus.text = parts.joinToString("  ·  ")
+        hoverHint.text = hover.hint ?: " "
+    }
+
     private fun wireInteractions() {
+        treemap.setOnHover { showHover(it) }
+        stackedBar.setOnHover { showHover(it) }
         treemap.setOnDrillChanged { applyDrill(it) }
         treemap.setOnSelect { g -> statsTable.selectPath(treemap.drillPathKeys().flatten() + g.key) }
         treemap.setOnContextMenu { g, e ->

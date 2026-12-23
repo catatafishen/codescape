@@ -1,10 +1,12 @@
 package com.github.projectstats
 
 import com.intellij.util.ui.JBUI
+import java.awt.AlphaComposite
 import java.awt.Color
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.RenderingHints
+import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.geom.Rectangle2D
 import javax.swing.JPanel
@@ -25,11 +27,39 @@ class StackedBarPanel : JPanel() {
     private var animStartNanos: Long = 0L
     private val animDurationMs = 260
 
+    /** Segment under the mouse; the other segments are dimmed while it is set. */
+    private var hoverGroup: StatGroup? = null
+    private var onHover: ((ChartHover?) -> Unit)? = null
+
     init {
         isOpaque = false
         preferredSize = JBUI.size(400, 8)
         minimumSize = JBUI.size(200, 6)
-        toolTipText = ""
+        val hover = object : MouseAdapter() {
+            override fun mouseMoved(e: MouseEvent) =
+                setHoverGroup(rects.firstOrNull { it.first.contains(e.x.toDouble(), e.y.toDouble()) }?.second)
+
+            override fun mouseExited(e: MouseEvent) = setHoverGroup(null)
+        }
+        addMouseListener(hover)
+        addMouseMotionListener(hover)
+    }
+
+    /** Fired whenever the hovered segment changes (null = nothing hovered), so the owner can show a readout. */
+    fun setOnHover(listener: (ChartHover?) -> Unit) {
+        onHover = listener
+    }
+
+    private fun setHoverGroup(hit: StatGroup?) {
+        if (hit === hoverGroup) return
+        hoverGroup = hit
+        repaint()
+        if (hit == null) {
+            onHover?.invoke(null)
+            return
+        }
+        val total = groups.sumOf { it.value(metric).toDouble() }.coerceAtLeast(1.0)
+        onHover?.invoke(ChartHover(hit, metric, hit.value(metric) / total, colorFor(hit), null))
     }
 
     fun setData(groups: List<StatGroup>, metric: Metric, colorFn: (StatGroup) -> Color, animate: Boolean = false) {
@@ -42,6 +72,7 @@ class StackedBarPanel : JPanel() {
         this.groups = groups
         this.metric = metric
         this.colorFor = colorFn
+        setHoverGroup(null)
         if (fromFractions != null) startAnimation(fromFractions) else stopAnimation()
         repaint()
     }
@@ -67,14 +98,6 @@ class StackedBarPanel : JPanel() {
         animTimer = null
         animFromFractions = null
         animT = 1f
-    }
-
-    override fun getToolTipText(event: MouseEvent): String? {
-        val hit = rects.firstOrNull { it.first.contains(event.point.x.toDouble(), event.point.y.toDouble()) }?.second
-            ?: return null
-        val total = groups.sumOf { it.value(metric).toDouble() }.coerceAtLeast(1.0)
-        val pct = 100.0 * hit.value(metric) / total
-        return "<html><b>${hit.key}</b>: ${format(metric, hit.value(metric))} (%.1f%%)</html>".format(pct)
     }
 
     override fun paintComponent(g: Graphics) {
@@ -107,8 +130,13 @@ class StackedBarPanel : JPanel() {
             val segW = (w * frac).coerceAtLeast(1.0)
             val rect = Rectangle2D.Double(x, 0.0, segW, h)
             placed += rect to grp
+            val prevComposite = g2.composite
+            if (hoverGroup != null && grp !== hoverGroup) {
+                g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.4f)
+            }
             g2.color = colorFor(grp)
             g2.fill(rect)
+            g2.composite = prevComposite
             x += segW
         }
         rects = placed
