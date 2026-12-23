@@ -8,6 +8,7 @@ import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.event.MouseMotionAdapter
 import java.awt.geom.Rectangle2D
+import java.awt.geom.RoundRectangle2D
 import java.util.Locale
 import javax.swing.JPanel
 import kotlin.collections.ArrayDeque
@@ -24,7 +25,6 @@ import kotlin.collections.firstOrNull
 import kotlin.collections.isNotEmpty
 import kotlin.collections.joinToString
 import kotlin.collections.last
-import kotlin.collections.lastIndex
 import kotlin.collections.map
 import kotlin.collections.plus
 import kotlin.collections.plusAssign
@@ -92,12 +92,72 @@ class TreemapPanel : JPanel() {
     private var hoverGroup: StatGroup? = null
     private var hoverChildRects: List<Pair<Rectangle2D.Double, StatGroup>> = emptyList()
 
+    // Interaction state used by the redesigned chrome (hover ring, selection, search dimming).
+    private var hoverCell: StatGroup? = null
+    private var selectedKey: String? = null
+    private var highlightQuery: String = ""
+    private var onSelect: ((StatGroup) -> Unit)? = null
+    private var onContextMenu: ((StatGroup, MouseEvent) -> Unit)? = null
+
+    /** Fired when the user clicks a cell (drillable or not), so the table can select the same row. */
+    fun setOnSelect(listener: (StatGroup) -> Unit) {
+        onSelect = listener
+    }
+
+    /** Fired on right-click over a cell; the owner shows a popup menu. Right-click on empty space still goes up a level. */
+    fun setOnContextMenu(listener: (StatGroup, MouseEvent) -> Unit) {
+        onContextMenu = listener
+    }
+
+    /** Highlights the cell with this key (used when a table row is selected). */
+    fun setSelectedKey(key: String?) {
+        if (selectedKey == key) return
+        selectedKey = key
+        repaint()
+    }
+
+    /** Dims every cell whose name doesn't contain [query] (blank = no dimming). */
+    fun setHighlightQuery(query: String) {
+        if (highlightQuery == query) return
+        highlightQuery = query
+        repaint()
+    }
+
+    /** Drills into the child of the currently shown level with [key]. Returns false if there is no such drillable cell. */
+    fun drillIntoKey(key: String): Boolean {
+        val hit = currentGroups().firstOrNull { it.key == key && it.children.isNotEmpty() } ?: return false
+        drillInto(hit)
+        return true
+    }
+
+    override fun getToolTipText(event: MouseEvent): String? {
+        val hit = hitTest(event.point) ?: return null
+        val total = currentGroups().sumOf { it.value(metric).toDouble() }.coerceAtLeast(1.0)
+        val pct = 100.0 * hit.value(metric) / total
+        val sb = StringBuilder("<html><b>").append(escape(hit.key)).append("</b><br>")
+        sb.append(format(metric, hit.value(metric))).append(String.format(Locale.US, " &middot; %.1f%%", pct))
+        sb.append("<br>").append("%,d files".format(hit.fileCount))
+        hit.coverageFraction()?.let { sb.append(String.format(Locale.US, "<br>Coverage %.0f%%", it * 100)) }
+        if (hit.children.isNotEmpty()) sb.append("<br><i>Click to drill in</i>")
+        return sb.append("</html>").toString()
+    }
+
     init {
         background = JBColor.background()
         preferredSize = JBUI.size(400, 300)
+        toolTipText = ""
         addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
-                val hit = hitTest(e.point) ?: return
+                val hit = hitTest(e.point) ?: run {
+                    if (e.button == MouseEvent.BUTTON3) popDrill()
+                    return
+                }
+                if (e.button == MouseEvent.BUTTON3) {
+                    val menu = onContextMenu
+                    if (menu != null) menu(hit, e) else popDrill()
+                    return
+                }
+                onSelect?.invoke(hit)
                 val hasChildren = hit.children.isNotEmpty()
                 val drillClick = (singleClickDrill && e.clickCount == 1 && e.button == MouseEvent.BUTTON1)
                         || e.clickCount == 2
@@ -112,6 +172,10 @@ class TreemapPanel : JPanel() {
         addMouseMotionListener(object : MouseMotionAdapter() {
             override fun mouseMoved(e: MouseEvent) {
                 val hit = hitTest(e.point)
+                if (hit !== hoverCell) {
+                    hoverCell = hit
+                    repaint()
+                }
                 // Cursor — only update when it actually needs to change to avoid native cursor churn.
                 val newCursor = if (singleClickDrill && hit != null && hit.children.isNotEmpty())
                     Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
@@ -130,6 +194,10 @@ class TreemapPanel : JPanel() {
         })
         addMouseListener(object : MouseAdapter() {
             override fun mouseExited(e: MouseEvent) {
+                if (hoverCell != null) {
+                    hoverCell = null
+                    repaint()
+                }
                 clearHoverPreview()
             }
         })
@@ -396,7 +464,6 @@ class TreemapPanel : JPanel() {
         rects.firstOrNull { it.first.contains(p.x.toDouble(), p.y.toDouble()) }?.second
 
 
-
     override fun paintComponent(g: Graphics) {
         super.paintComponent(g)
         val g2 = g as Graphics2D
@@ -405,8 +472,8 @@ class TreemapPanel : JPanel() {
         val w = width.toDouble()
         val h = height.toDouble()
         if (data.isEmpty() || w <= 2 || h <= 2) {
-            g2.color = JBColor.foreground()
-            g2.drawString("No data. Click Refresh to scan.", 12, 20)
+            g2.color = JBColor.GRAY
+            g2.drawString("Nothing to show for the current filters.", 12, 20 + g2.fontMetrics.ascent)
             rects = emptyList()
             return
         }
@@ -510,13 +577,26 @@ class TreemapPanel : JPanel() {
         if (rect.width < 0.5 || rect.height < 0.5) return
         val color = colorFor(grp)
         val prev = g2.composite
-        if (fillAlpha < 0.999f) {
-            g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, fillAlpha)
+        val dimmed = highlightQuery.isNotEmpty() && !grp.key.contains(highlightQuery, ignoreCase = true)
+        val alpha = if (dimmed) fillAlpha * 0.25f else fillAlpha
+        if (alpha < 0.999f) {
+            g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha)
         }
+        // 1px gap between cells + softly rounded corners, matching the rest of the New UI.
+        val gap = if (rect.width > 4 && rect.height > 4) 1.0 else 0.0
+        val arc = minOf(6.0, rect.width / 4, rect.height / 4).coerceAtLeast(0.0)
+        val shape = RoundRectangle2D.Double(
+            rect.x + gap, rect.y + gap, rect.width - 2 * gap, rect.height - 2 * gap, arc, arc,
+        )
         g2.color = color
-        g2.fill(rect)
-        g2.color = JBColor.border()
-        g2.draw(rect)
+        g2.fill(shape)
+        if (grp === hoverCell || grp.key == selectedKey) {
+            g2.color = if (grp.key == selectedKey) JBUI.CurrentTheme.Focus.focusColor() else Gray._255
+            val oldStroke = g2.stroke
+            g2.stroke = BasicStroke(if (grp.key == selectedKey) 2f else 1.5f)
+            g2.draw(shape)
+            g2.stroke = oldStroke
+        }
         if (drawLabel) drawCellLabel(g2, rect, grp, color)
         g2.composite = prev
     }
@@ -701,39 +781,3 @@ class TreemapPanel : JPanel() {
     private fun escape(s: String) = s.replace("<", "&lt;").replace(">", "&gt;")
 }
 
-// ------- color / format helpers shared across UI -------
-
-fun hashColor(key: String): Color {
-    // Golden-ratio hue hash for visually distinct, stable colors.
-    val h = (key.hashCode().toLong() and 0xFFFFFFFFL)
-    val hue = ((h % 1000) / 1000f + 0.618034f) % 1f
-    val sat = 0.55f
-    val bri = if (JBColor.isBright()) 0.85f else 0.70f
-    return Color.getHSBColor(hue, sat, bri)
-}
-
-fun contrastingText(bg: Color): Color {
-    val luminance = (0.299 * bg.red + 0.587 * bg.green + 0.114 * bg.blue) / 255.0
-    return if (luminance > 0.6) Gray._30 else Gray._240
-}
-
-fun humanBytes(b: Long): String {
-    if (b < 1024) return "$b B"
-    val units = arrayOf("KB", "MB", "GB", "TB")
-    var v = b.toDouble() / 1024
-    var i = 0
-    while (v >= 1024 && i < units.lastIndex) {
-        v /= 1024; i++
-    }
-    return String.format(Locale.US, "%.1f %s", v, units[i])
-}
-
-fun format(metric: Metric, value: Long): String = when (metric) {
-    Metric.SIZE -> humanBytes(value)
-    Metric.LOC, Metric.NON_BLANK_LOC, Metric.CODE_LOC,
-    Metric.COVERED_LOC, Metric.UNCOVERED_LOC -> "%,d lines".format(value)
-
-    Metric.COMPLEXITY -> "%,d".format(value)
-    Metric.FILE_COUNT -> "%,d files".format(value)
-    Metric.COMMIT_COUNT -> "%,d commits".format(value)
-}
