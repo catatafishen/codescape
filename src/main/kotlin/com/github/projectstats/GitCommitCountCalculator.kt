@@ -42,7 +42,8 @@ object GitCommitCountCalculator {
         return result
     }
 
-    private fun discoverGitRoots(project: Project): List<String> {
+    /** Absolute, `/`-separated roots of the git repositories that contain the project's content roots. */
+    internal fun discoverGitRoots(project: Project): List<String> {
         val rootManager = ProjectRootManager.getInstance(project)
         val candidates = LinkedHashSet<String>()
         project.basePath?.let { candidates += it }

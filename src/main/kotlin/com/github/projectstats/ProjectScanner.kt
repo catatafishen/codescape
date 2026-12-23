@@ -5,6 +5,7 @@ import com.github.projectstats.coverage.CoverageLoader
 import com.github.projectstats.coverage.CoverageMatcher
 import com.github.projectstats.coverage.CoverageReportSettings
 import com.intellij.openapi.application.runReadAction
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
@@ -26,6 +27,8 @@ import java.util.concurrent.TimeUnit
 
 object ProjectScanner {
 
+    private val LOG = Logger.getInstance(ProjectScanner::class.java)
+
     private const val MAX_FILE_BYTES = 4L * 1024 * 1024 // skip files larger than 4 MiB
 
     /** Common build-output and VCS directories — skipped early to keep VFS walks fast. */
@@ -39,6 +42,13 @@ object ProjectScanner {
         indicator?.text = "Reading git history"
         val commitCounts: Map<String, Int> = GitCommitCountCalculator.compute(project, indicator)
 
+        indicator?.text = "Reading git ignore rules"
+        val gitIgnored = GitIgnoredFiles.load(
+            GitCommitCountCalculator.discoverGitRoots(project),
+            checkCanceled = { indicator?.checkCanceled() },
+            onProblem = { LOG.info(it) },
+        )
+
         indicator?.text = "Scanning project files"
 
         val rootManager = ProjectRootManager.getInstance(project)
@@ -50,7 +60,8 @@ object ProjectScanner {
         if (projectBase != null) roots.add(projectBase)
 
         val toProcess = collectFiles(roots, fileIndex, indicator)
-        val rawFiles = classifyInParallel(toProcess, project, fileIndex, projectBase, commitCounts, indicator)
+        val rawFiles =
+            classifyInParallel(toProcess, project, fileIndex, projectBase, commitCounts, gitIgnored, indicator)
 
         // Coverage is opt-in: we only attach it if a recognised report exists at a standard path.
         val settings = CoverageReportSettings.getInstance(project)
@@ -138,6 +149,7 @@ object ProjectScanner {
         fileIndex: ProjectFileIndex,
         projectBase: VirtualFile?,
         commitCounts: Map<String, Int>,
+        gitIgnored: GitIgnoredFiles.Matcher,
         indicator: ProgressIndicator?,
     ): List<FileStat> {
         val parallelism = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
@@ -154,8 +166,11 @@ object ProjectScanner {
                         classify(file, project, fileIndex, projectBase)
                     }?.let { base ->
                         // Flag rather than drop VCS-ignored files, so the UI filter can toggle
-                        // them without a rescan.
-                        val stat = if (changeListManager.isIgnoredFile(file)) base.copy(vcsIgnored = true) else base
+                        // them without a rescan. Git is asked directly first: the IDE only knows
+                        // files under the project's own VCS roots, and only once it has loaded
+                        // the VCS status. The IDE check still covers other VCSs.
+                        val ignored = gitIgnored.isIgnored(file.path) || changeListManager.isIgnoredFile(file)
+                        val stat = if (ignored) base.copy(vcsIgnored = true) else base
                         if (commitCounts.isEmpty()) stat
                         else stat.copy(commitCount = commitCounts[file.path] ?: 0)
                     }
