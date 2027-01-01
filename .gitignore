@@ -6,6 +6,11 @@ build/
 .idea/usage.statistics.xml
 .idea/tasks.xml
 .idea/mcpServer.xml
+.idea/chatWebServer.xml
+.idea/jarRepositories.xml
+.idea/kotlinc.xml
+.idea/libraries/
+.idea/modules.xml
 .agent-work/
 .agentbridge/
 .copilot/
