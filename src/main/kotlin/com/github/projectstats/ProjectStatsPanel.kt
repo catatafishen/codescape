@@ -3,6 +3,7 @@ package com.github.projectstats
 import com.intellij.icons.AllIcons
 import com.intellij.ide.projectView.ProjectView
 import com.intellij.ide.util.PropertiesComponent
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.*
 import com.intellij.openapi.actionSystem.ex.ComboBoxAction
 import com.intellij.openapi.actionSystem.ex.CustomComponentAction
@@ -25,8 +26,11 @@ import com.intellij.ui.components.breadcrumbs.Crumb
 import com.intellij.util.ui.ColorIcon
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import git4idea.repo.GitRepository
+import git4idea.repo.GitRepositoryChangeListener
 import java.awt.*
 import java.awt.datatransfer.StringSelection
+import java.awt.event.HierarchyEvent
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -42,7 +46,7 @@ import javax.swing.event.DocumentEvent
  * coverage, refresh) → breadcrumbs + name filter → the active view (Overview: treemap + tree-table,
  * or History: size-over-time chart).
  */
-class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
+class ProjectStatsPanel(private val project: Project, parentDisposable: Disposable) : JPanel(BorderLayout()) {
 
     private enum class View { OVERVIEW, HISTORY }
 
@@ -118,7 +122,12 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     /** Newest history batch produced by the background scan that the EDT hasn't applied yet. */
     private val pendingHistory = AtomicReference<HistoryChartPanel.PreparedHistory?>(null)
     private var historyScanning = false
-    private var historyScanStarted = false
+
+    /** True when the chart may be missing commits: never scanned, or HEAD moved since the last scan started. */
+    private var historyStale = true
+
+    /** Last HEAD revision reported per git root, to tell new commits from other repository changes. */
+    private val historyHeads = HashMap<String, String?>()
     private val historyStatusLabel = JBLabel(" ").apply { foreground = UIUtil.getContextHelpForeground() }
     private val historyRangeLabel = JBLabel(" ").apply { foreground = UIUtil.getContextHelpForeground() }
 
@@ -183,6 +192,7 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
 
         configureSearchField()
         wireInteractions()
+        watchForNewCommits(parentDisposable)
         showOverviewCard(CARD_EMPTY)
         refreshViews()
     }
@@ -482,12 +492,13 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
     private inner class RefreshAction : DumbAwareAction(
         CodeScapeBundle.message("toolbar.refresh"), null, AllIcons.Actions.Refresh,
     ) {
-        override fun actionPerformed(e: AnActionEvent) = runScan()
+        override fun actionPerformed(e: AnActionEvent) = if (view == View.HISTORY) runHistoryScan() else runScan()
         override fun update(e: AnActionEvent) {
-            e.presentation.icon = if (isScanning) AnimatedIcon.Default.INSTANCE else AllIcons.Actions.Refresh
-            e.presentation.isEnabled = !isScanning
+            val busy = if (view == View.HISTORY) historyScanning else isScanning
+            e.presentation.icon = if (busy) AnimatedIcon.Default.INSTANCE else AllIcons.Actions.Refresh
+            e.presentation.isEnabled = !busy
             e.presentation.text =
-                if (isScanning) CodeScapeBundle.message("toolbar.refresh.scanning") else CodeScapeBundle.message("toolbar.refresh")
+                if (busy) CodeScapeBundle.message("toolbar.refresh.scanning") else CodeScapeBundle.message("toolbar.refresh")
         }
 
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
@@ -600,7 +611,7 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         if (isHistory) {
             showCard(mainViewHost, CARD_MAIN_HISTORY)
             updateBreadcrumbs()
-            if (!historyScanStarted) runHistoryScan()
+            refreshHistoryIfStale()
             return
         }
         showCard(mainViewHost, CARD_MAIN_OVERVIEW)
@@ -771,9 +782,38 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         }
     }
 
+    /**
+     * Marks the history stale whenever HEAD moves (commit, pull, rebase, checkout — from the IDE or
+     * the command line) and rescans right away if the chart is on screen, or once it next is.
+     */
+    private fun watchForNewCommits(parentDisposable: Disposable) {
+        project.messageBus.connect(parentDisposable).subscribe(
+            GitRepository.GIT_REPO_CHANGE,
+            GitRepositoryChangeListener { repository ->
+                val root = repository.root.path
+                val head = repository.currentRevision
+                ApplicationManager.getApplication().invokeLater({
+                    // Other repository changes (e.g. a new branch or remote ref) don't affect the chart.
+                    if (historyHeads.put(root, head) != head) {
+                        historyStale = true
+                        refreshHistoryIfStale()
+                    }
+                }, project.disposed)
+            },
+        )
+        addHierarchyListener { e ->
+            if (e.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L) refreshHistoryIfStale()
+        }
+    }
+
+    private fun refreshHistoryIfStale() {
+        if (historyStale && view == View.HISTORY && isShowing) runHistoryScan()
+    }
+
     private fun runHistoryScan() {
+        // If HEAD moves mid-scan, historyStale stays set and finishHistoryScan starts another one.
         if (historyScanning) return
-        historyScanStarted = true
+        historyStale = false
         historyScanning = true
         historyStopRequested.set(false)
         setHistoryStatus(CodeScapeBundle.message("history.scanning"), true)
@@ -811,13 +851,19 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
 
             override fun onCancel() {
                 applyPendingHistory()
-                finishHistoryScan(CodeScapeBundle.message("history.stopped", historyData.commits.size))
+                finishHistoryScan(
+                    CodeScapeBundle.message("history.stopped", historyData.commits.size),
+                    interrupted = true,
+                )
             }
 
             override fun onThrowable(error: Throwable) {
                 super.onThrowable(error) // keep the default logging
                 applyPendingHistory()
-                finishHistoryScan(CodeScapeBundle.message("history.failed", error.message ?: ""))
+                finishHistoryScan(
+                    CodeScapeBundle.message("history.failed", error.message ?: ""),
+                    interrupted = true,
+                )
             }
         }.queue()
     }
@@ -830,11 +876,13 @@ class ProjectStatsPanel(private val project: Project) : JPanel(BorderLayout()) {
         return true
     }
 
-    private fun finishHistoryScan(status: String) {
+    private fun finishHistoryScan(status: String, interrupted: Boolean = historyStopRequested.get()) {
         historyScanning = false
         historyStopRequested.set(false)
         setHistoryStatus(status, false)
         updateToolbars()
+        // Don't immediately restart a scan the user just stopped, or one that failed.
+        if (!interrupted) refreshHistoryIfStale()
     }
 
     // ================================================================== coverage dialog
