@@ -46,6 +46,7 @@ object CoverageLoader {
 
         VfsUtilCore.visitChildrenRecursively(projectBase, object : VirtualFileVisitor<Any?>() {
             override fun visitFile(file: VirtualFile): Boolean {
+                indicator?.checkCanceled()
                 if (file.isDirectory) {
                     return file.name !in SKIPPED_DIRS
                 }
@@ -106,6 +107,7 @@ object CoverageLoader {
 
         VfsUtilCore.visitChildrenRecursively(projectBase, object : VirtualFileVisitor<Any?>() {
             override fun visitFile(file: VirtualFile): Boolean {
+                indicator?.checkCanceled()
                 if (file.isDirectory) {
                     return file.name !in SKIPPED_DIRS
                 }

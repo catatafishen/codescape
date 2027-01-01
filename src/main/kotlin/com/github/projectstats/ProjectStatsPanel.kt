@@ -17,6 +17,7 @@ import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.guessProjectDir
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.*
 import com.intellij.ui.components.JBLabel
@@ -104,6 +105,8 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
     private lateinit var rightToolbar: ActionToolbar
 
     // ---- scan state ----
+    /** Ends when the tool window goes away: the project closes, or the plugin is updated or disabled. */
+    private val scans = ScanLifetime()
     private var scanResult: ScanResult? = null
     private var scanError: String? = null
     private var rootGroups: List<StatGroup> = emptyList()
@@ -193,6 +196,10 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
         configureSearchField()
         wireInteractions()
         watchForNewCommits(parentDisposable)
+        Disposer.register(parentDisposable) {
+            searchDebounce.stop()
+            scans.end()
+        }
         showOverviewCard(CARD_EMPTY)
         refreshViews()
     }
@@ -553,6 +560,7 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
     // ================================================================== scanning
 
     fun runScan() {
+        if (scans.isOver) return
         // Never run two scans at once (each one spawns git and parses every file). A request that
         // arrives mid-scan — e.g. toggling a coverage report — is remembered and replayed afterwards.
         if (isScanning) {
@@ -569,12 +577,13 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = false
                 indicator.text = "Scanning project files"
-                result = ProjectScanner.scan(project, indicator)
+                result = scans.run(indicator::cancel) { ProjectScanner.scan(project, indicator) }
             }
 
             // onSuccess/onFinished run on the EDT and are skipped/handled correctly on project
             // disposal, unlike a bare invokeLater from run().
             override fun onSuccess() {
+                if (scans.isOver) return
                 scanResult = result ?: return
                 refreshViews()
             }
@@ -591,10 +600,11 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
 
             override fun onFinished() {
                 isScanning = false
+                if (scans.isOver) return
                 updateToolbars()
                 if (rescanRequested) {
                     rescanRequested = false
-                    if (!project.isDisposed) runScan()
+                    runScan()
                 }
             }
         }.queue()
@@ -798,7 +808,7 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
                         historyStale = true
                         refreshHistoryIfStale()
                     }
-                }, project.disposed)
+                }, { scans.isOver })
             },
         )
         addHierarchyListener { e ->
@@ -812,7 +822,7 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
 
     private fun runHistoryScan() {
         // If HEAD moves mid-scan, historyStale stays set and finishHistoryScan starts another one.
-        if (historyScanning) return
+        if (historyScanning || scans.isOver) return
         historyStale = false
         historyScanning = true
         historyStopRequested.set(false)
@@ -821,24 +831,26 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
         object : Task.Backgroundable(project, "Scanning git history for size over time", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
-                GitHistoryCalculator.compute(project, indicator, historyStopRequested) { commits ->
-                    // Aggregate here on the background thread — it walks the whole history, which
-                    // must not happen on the EDT for every streamed batch.
-                    val prepared = historyChart.prepare(HistoryData(commits))
-                    // Coalesce: if the EDT is busy, only the newest batch is applied when it catches up.
-                    if (pendingHistory.getAndSet(prepared) == null) {
-                        ApplicationManager.getApplication().invokeLater {
-                            if (applyPendingHistory()) {
-                                setHistoryStatus(
-                                    CodeScapeBundle.message(
-                                        "history.scanned",
-                                        historyData.commits.size
-                                    ) + "…", true
-                                )
-                            }
-                        }
-                    }
+                // Stopping, unlike cancelling, still caches the commits that were read so far.
+                scans.run({ historyStopRequested.set(true) }) {
+                    GitHistoryCalculator.compute(project, indicator, historyStopRequested, ::showProgress)
                 }
+            }
+
+            private fun showProgress(commits: List<HistoryCommit>) {
+                if (scans.isOver) return
+                // Aggregate here on the background thread — it walks the whole history, which
+                // must not happen on the EDT for every streamed batch.
+                val prepared = historyChart.prepare(HistoryData(commits))
+                // Coalesce: if the EDT is busy, only the newest batch is applied when it catches up.
+                if (pendingHistory.getAndSet(prepared) != null) return
+                ApplicationManager.getApplication().invokeLater({
+                    if (applyPendingHistory()) {
+                        setHistoryStatus(
+                            CodeScapeBundle.message("history.scanned", historyData.commits.size) + "…", true
+                        )
+                    }
+                }, { scans.isOver })
             }
 
             override fun onSuccess() {
@@ -871,6 +883,7 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
     /** Applies the newest streamed history batch, if one is waiting. Returns false if there was none. */
     private fun applyPendingHistory(): Boolean {
         val prepared = pendingHistory.getAndSet(null) ?: return false
+        if (scans.isOver) return false
         historyData = prepared.data
         historyChart.setData(prepared)
         return true
@@ -878,6 +891,7 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
 
     private fun finishHistoryScan(status: String, interrupted: Boolean = historyStopRequested.get()) {
         historyScanning = false
+        if (scans.isOver) return
         historyStopRequested.set(false)
         setHistoryStatus(status, false)
         updateToolbars()
@@ -894,7 +908,7 @@ class ProjectStatsPanel(private val project: Project, parentDisposable: Disposab
                 init()
             }
 
-            override fun createCenterPanel(): JComponent = CoverageReportPanel(project) { runScan() }
+            override fun createCenterPanel(): JComponent = CoverageReportPanel(project, disposable) { runScan() }
             override fun getPreferredFocusedComponent(): JComponent? = null
         }
         dialog.showAndGet()

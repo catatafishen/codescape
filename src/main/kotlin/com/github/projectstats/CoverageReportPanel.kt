@@ -2,13 +2,16 @@ package com.github.projectstats
 
 import com.github.projectstats.coverage.CoverageLoader
 import com.github.projectstats.coverage.CoverageReportSettings
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
+import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.guessProjectDir
+import com.intellij.openapi.util.Disposer
 import com.intellij.ui.CheckBoxList
 import com.intellij.ui.ToolbarDecorator
 import com.intellij.util.ui.JBUI
@@ -20,7 +23,11 @@ import javax.swing.JPanel
  * Standard IDE list-with-toolbar for choosing which coverage reports feed the stats.
  * Auto-discovered reports can be toggled; manually added ones can also be removed.
  */
-class CoverageReportPanel(private val project: Project, private val onChanged: () -> Unit) : JPanel(BorderLayout()) {
+class CoverageReportPanel(
+    private val project: Project,
+    parentDisposable: Disposable,
+    private val onChanged: () -> Unit,
+) : JPanel(BorderLayout()) {
 
     private data class Item(val path: String, val auto: Boolean)
 
@@ -46,19 +53,21 @@ class CoverageReportPanel(private val project: Project, private val onChanged: (
         add(decorated, BorderLayout.CENTER)
 
         refreshReportList()
-        discoverReportsInBackground()
+        discoverReportsInBackground(parentDisposable)
     }
 
     /**
      * Auto-discovery walks the whole project tree, so it runs once on a pooled thread instead of
      * on the EDT every time the list is rebuilt. Manual reports show straight away and the
-     * auto-detected ones fill in when the walk finishes.
+     * auto-detected ones fill in when the walk finishes. Closing the dialog cancels the walk.
      */
-    private fun discoverReportsInBackground() {
+    private fun discoverReportsInBackground(parentDisposable: Disposable) {
         val projectBase = project.guessProjectDir() ?: return
+        val indicator = EmptyProgressIndicator()
+        Disposer.register(parentDisposable) { indicator.cancel() }
         ApplicationManager.getApplication().executeOnPooledThread {
             val found = try {
-                CoverageLoader.discoverReports(projectBase, null).autoDetected
+                CoverageLoader.discoverReports(projectBase, indicator).autoDetected
             } catch (e: ProcessCanceledException) {
                 throw e
             } catch (_: Exception) {
@@ -68,7 +77,7 @@ class CoverageReportPanel(private val project: Project, private val onChanged: (
             ApplicationManager.getApplication().invokeLater({
                 autoDetectedReports = found
                 refreshReportList()
-            }, ModalityState.any())
+            }, ModalityState.any(), { indicator.isCanceled })
         }
     }
 
