@@ -12,7 +12,7 @@ import com.intellij.ui.content.ContentFactory
  */
 class ProjectStatsToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
-        val panel = ProjectStatsPanel(project)
+        val panel = ProjectStatsPanel(project, toolWindow.disposable)
         val content = ContentFactory.getInstance().createContent(panel, "", false)
         content.isCloseable = false
         toolWindow.contentManager.addContent(content)

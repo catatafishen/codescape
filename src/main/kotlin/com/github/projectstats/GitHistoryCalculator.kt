@@ -21,13 +21,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * as a delete + an add, so the old directory shrinks and the new one grows. With detection on,
  * pure renames have a net of 0 and would leave the old directory's size stuck forever.
  *
- * Results are cached on disk (see [GitHistoryCache]) so repeat invocations only read commits
- * newer than the last cached one. If the cached commit is no longer reachable from HEAD (history
- * rewritten via rebase/force-push), falls back to a full rescan for that root.
+ * Results are cached on disk (see [GitHistoryCache]) so repeat invocations only read commits the
+ * cache is missing. After an amend, rebase or branch switch, the cached commits that are still on
+ * the mainline are kept and only the rest is re-read.
  */
 object GitHistoryCalculator {
 
-    private val LOG = Logger.getInstance(GitHistoryCalculator::class.java)
+    /** A getter, not a field, so unit tests can load this class without the IntelliJ platform on the classpath. */
+    private val LOG get() = Logger.getInstance(GitHistoryCalculator::class.java)
     private const val PROCESS_TIMEOUT_SECONDS = 600L
 
     /** Offer an in-progress batch to [onBatch] after this many newly-parsed commits (subject to rate limiting). */
@@ -117,38 +118,47 @@ object GitHistoryCalculator {
         return null
     }
 
-    /** Appends newly-discovered commits (oldest to newest) directly into [accum]. */
-    private fun readHistory(
+    /**
+     * Brings [accum] (oldest to newest) in line with the current mainline: drops cached commits that
+     * are no longer on it, then appends the missing ones.
+     */
+    internal fun readHistory(
         repoRoot: String,
         accum: MutableList<HistoryCommit>,
         indicator: ProgressIndicator?,
         stopRequested: AtomicBoolean,
         onBatch: () -> Unit,
     ) {
-        val lastSha = accum.lastOrNull()?.sha
-        val range = if (lastSha != null && isAncestor(repoRoot, lastSha)) {
-            "$lastSha..HEAD"
-        } else {
-            accum.clear()
-            "HEAD"
-        }
+        val mainline = readMainline(repoRoot) ?: return
+        // Comparing against the mainline itself, not just "is the last cached commit an ancestor of
+        // HEAD": a merged side branch is an ancestor too, and keeping its commits would count its
+        // lines twice (once per commit, once in the merge).
+        var keep = 0
+        while (keep < accum.size && keep < mainline.size && accum[keep].sha == mainline[keep]) keep++
+        accum.subList(keep, accum.size).clear()
+        if (keep == mainline.size) return
+
+        val head = mainline.last()
+        val range = if (keep > 0) "${mainline[keep - 1]}..$head" else head
         val proc = startGitLog(repoRoot, range) ?: return
         parseInto(proc, repoRoot, accum, indicator, stopRequested, onBatch)
     }
 
-    /** True if [sha] is still an ancestor of HEAD (cache is safe to extend incrementally). */
-    private fun isAncestor(repoRoot: String, sha: String): Boolean {
+    /** SHAs of HEAD's first-parent chain, oldest first, or null if git couldn't list them. */
+    private fun readMainline(repoRoot: String): List<String>? {
         return try {
-            val proc = ProcessBuilder("git", "-C", repoRoot, "merge-base", "--is-ancestor", sha, "HEAD")
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            val proc = ProcessBuilder("git", "-C", repoRoot, "rev-list", "--first-parent", "--reverse", "HEAD")
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
-            val finished = proc.waitFor(10, TimeUnit.SECONDS)
-            val ok = finished && proc.exitValue() == 0
-            if (proc.isAlive) proc.destroyForcibly()
-            ok
+            try {
+                val shas = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readLines() }
+                shas.takeIf { proc.waitFor(10, TimeUnit.SECONDS) && proc.exitValue() == 0 }
+            } finally {
+                if (proc.isAlive) proc.destroyForcibly()
+            }
         } catch (e: IOException) {
-            false
+            LOG.info("Could not list mainline commits for $repoRoot: ${e.message}")
+            null
         }
     }
 
